@@ -13,6 +13,7 @@
 		AA0000040000000000000004 /* StarStackBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000040000000000000004 /* StarStackBridge.swift */; };
 		AA0000050000000000000005 /* CameraManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000050000000000000005 /* CameraManager.swift */; };
 		AA0000060000000000000006 /* StarStackViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000060000000000000006 /* StarStackViewModel.swift */; };
+		AA0000070000000000000007 /* MountClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000070000000000000007 /* MountClient.swift */; };
 		AA0000110000000000000011 /* Frameworks/StarStackCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000110000000000000011 /* Frameworks/StarStackCore.xcframework */; };
 /* End PBXBuildFile section */
 
@@ -24,6 +25,7 @@
 		BB0000040000000000000004 /* StarStackBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StarStackBridge.swift; sourceTree = "<group>"; };
 		BB0000050000000000000005 /* CameraManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraManager.swift; sourceTree = "<group>"; };
 		BB0000060000000000000006 /* StarStackViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StarStackViewModel.swift; sourceTree = "<group>"; };
+		BB0000070000000000000007 /* MountClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MountClient.swift; sourceTree = "<group>"; };
 		BB0000110000000000000011 /* Frameworks/StarStackCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/StarStackCore.xcframework; sourceTree = "<group>"; };
 		BB0000120000000000000012 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -59,6 +61,7 @@
 				BB0000040000000000000004 /* StarStackBridge.swift */,
 				BB0000050000000000000005 /* CameraManager.swift */,
 				BB0000060000000000000006 /* StarStackViewModel.swift */,
+				BB0000070000000000000007 /* MountClient.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -148,6 +151,7 @@
 				AA0000040000000000000004 /* StarStackBridge.swift in Sources */,
 				AA0000050000000000000005 /* CameraManager.swift in Sources */,
 				AA0000060000000000000006 /* StarStackViewModel.swift in Sources */,
+				AA0000070000000000000007 /* MountClient.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -95,8 +95,9 @@ enum CaptureRunState: Equatable {
 
 enum DrawerTab: String, CaseIterable, Identifiable {
     case capture = "Capture"
-    case stretch = "Stretch & Color"
+    case stretch = "Stretch"
     case calibrate = "Calibrate"
+    case guide = "Guide"
     var id: String { rawValue }
 }
 
@@ -109,7 +110,8 @@ enum ImagingMode: String, CaseIterable, Identifiable {
 enum PlanetaryDrawerTab: String, CaseIterable, Identifiable {
     case capture = "Capture"
     case stack = "Stack"
-    case wavelets = "Wavelets & RGB"
+    case wavelets = "Wavelets"
+    case guide = "Guide"
     var id: String { rawValue }
 }
 
@@ -186,5 +188,116 @@ struct PlanetaryTelemetryModel: Codable {
         target_locked: false,
         quality_curve: [],
         status: "Frame Jupiter, Saturn, or Moon & tap RECORD BURST"
+    )
+}
+
+// MARK: - Telescope Target-Centering Guider Models (PHD2 Multi-Star + Planetary Disk)
+
+enum GuideTrackModeModel: String, Codable, CaseIterable, Identifiable {
+    case multiStarPhd2 = "MultiStarPhd2"
+    case planetaryDisk = "PlanetaryDisk"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .multiStarPhd2: return "Multi-Star (PHD2)"
+        case .planetaryDisk: return "Planetary Disk"
+        }
+    }
+}
+
+enum GuiderRunStateModel: String, Codable {
+    case idle = "Idle"
+    case calibratingEast = "CalibratingEast"
+    case calibratingNorth = "CalibratingNorth"
+    case guiding = "Guiding"
+
+    var isActive: Bool { self != .idle }
+    var isCalibrating: Bool { self == .calibratingEast || self == .calibratingNorth }
+}
+
+struct GuideConfigModel: Codable, Equatable {
+    var track_mode: GuideTrackModeModel = .multiStarPhd2
+    var cadence_seconds: Double = 2.0
+    var deadband_px: Double = 4.0
+    var aggressiveness: Double = 0.65
+    var hysteresis: Double = 0.15
+    var min_pulse_ms: UInt32 = 40
+    var max_pulse_ms: UInt32 = 1800
+    var calibration_pulse_ms: UInt32 = 900
+    var invert_ra: Bool = false
+    var invert_dec: Bool = false
+}
+
+struct GuideCalibrationModel: Codable {
+    let calibrated: Bool
+    let east_px_per_sec: [Double]
+    let north_px_per_sec: [Double]
+    let camera_angle_deg: Double
+    let mirrored: Bool
+
+    static let uncalibrated = GuideCalibrationModel(
+        calibrated: false,
+        east_px_per_sec: [12.0, 0.0],
+        north_px_per_sec: [0.0, -12.0],
+        camera_angle_deg: 0.0,
+        mirrored: false
+    )
+}
+
+struct GuidePulseCommandModel: Codable {
+    let ra_ms: Int32
+    let dec_ms: Int32
+
+    static let zero = GuidePulseCommandModel(ra_ms: 0, dec_ms: 0)
+}
+
+struct GuideHistoryPointModel: Codable {
+    let ra_err_px: Double
+    let dec_err_px: Double
+    let ra_pulse_ms: Int32
+    let dec_pulse_ms: Int32
+}
+
+struct GuideTelemetryModel: Codable {
+    let state: GuiderRunStateModel
+    let track_mode: GuideTrackModeModel
+    let calibration: GuideCalibrationModel
+    let locked_stars: Int
+    let matched_stars: Int
+    let error_x_px: Double
+    let error_y_px: Double
+    let ra_err_px: Double
+    let dec_err_px: Double
+    let total_err_px: Double
+    let ra_rms_px: Double
+    let dec_rms_px: Double
+    let total_rms_px: Double
+    let pulse: GuidePulseCommandModel
+    let last_pulse_label: String
+    let lost_ticks: Int
+    let history: [GuideHistoryPointModel]
+    let status: String
+
+    static let idle = GuideTelemetryModel(
+        state: .idle,
+        track_mode: .multiStarPhd2,
+        calibration: .uncalibrated,
+        locked_stars: 0,
+        matched_stars: 0,
+        error_x_px: 0,
+        error_y_px: 0,
+        ra_err_px: 0,
+        dec_err_px: 0,
+        total_err_px: 0,
+        ra_rms_px: 0,
+        dec_rms_px: 0,
+        total_rms_px: 0,
+        pulse: .zero,
+        last_pulse_label: "Idle",
+        lost_ticks: 0,
+        history: [],
+        status: "Guider idle — connect mount, Auto-Calibrate, or Start"
     )
 }

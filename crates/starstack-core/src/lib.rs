@@ -10,6 +10,7 @@
 //! - Instant re-stretching (`asinh`, MTF, gradient removal, color balance, saturation, denoise, sharpen)
 
 pub mod align;
+pub mod guider;
 pub mod planetary;
 pub mod process;
 

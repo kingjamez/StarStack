@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use starstack_core::{
+    guider::{GuideConfig, TelescopeGuider},
     planetary::{PlanetaryCaptureConfig, PlanetaryLuckyEngine, PlanetaryProcessParams},
     process::ProcessParams,
     RgbLiveStacker, StackConfig,
@@ -17,6 +18,7 @@ struct EngineState {
     planetary: PlanetaryLuckyEngine,
     planetary_preview_jpeg: Vec<u8>,
     planetary_export_png16: Vec<u8>,
+    guider: TelescopeGuider,
 }
 
 pub struct StarStackEngine {
@@ -53,6 +55,7 @@ pub unsafe extern "C" fn starstack_create() -> *mut StarStackEngine {
             planetary: PlanetaryLuckyEngine::default(),
             planetary_preview_jpeg: Vec::new(),
             planetary_export_png16: Vec::new(),
+            guider: TelescopeGuider::default(),
         }),
     }))
 }
@@ -588,4 +591,115 @@ pub unsafe extern "C" fn starstack_planetary_copy_export_png16(
         );
     }
     len
+}
+
+// MARK: - Shared Telescope Target-Centering Guider FFI (PHD2 Multi-Star + Planetary)
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_set_config_json(
+    engine: *mut StarStackEngine,
+    json_str: *const c_char,
+) -> bool {
+    if engine.is_null() {
+        return false;
+    }
+    let Some(s) = cstr_to_str(json_str) else {
+        return false;
+    };
+    let Ok(cfg) = serde_json::from_str::<GuideConfig>(s) else {
+        return false;
+    };
+    if let Ok(mut guard) = (*engine).inner.lock() {
+        let mode_changed = guard.guider.config.track_mode != cfg.track_mode;
+        guard.guider.config = cfg;
+        if mode_changed {
+            guard.guider.recenter_lock();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_start_calibration(
+    engine: *mut StarStackEngine,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(mut guard) = (*engine).inner.lock() else {
+        return std::ptr::null_mut();
+    };
+    let tel = guard.guider.start_calibration();
+    to_c_json(&tel)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_start_guiding(
+    engine: *mut StarStackEngine,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(mut guard) = (*engine).inner.lock() else {
+        return std::ptr::null_mut();
+    };
+    let tel = guard.guider.start_guiding();
+    to_c_json(&tel)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_stop(engine: *mut StarStackEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(mut guard) = (*engine).inner.lock() else {
+        return std::ptr::null_mut();
+    };
+    let tel = guard.guider.stop();
+    to_c_json(&tel)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_recenter_lock(engine: *mut StarStackEngine) {
+    if engine.is_null() {
+        return;
+    }
+    if let Ok(mut guard) = (*engine).inner.lock() {
+        guard.guider.recenter_lock();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_get_telemetry(
+    engine: *mut StarStackEngine,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(guard) = (*engine).inner.lock() else {
+        return std::ptr::null_mut();
+    };
+    to_c_json(&guard.guider.telemetry())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_guider_step_bgra(
+    engine: *mut StarStackEngine,
+    bgra_ptr: *const u8,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+) -> *mut c_char {
+    if engine.is_null() || bgra_ptr.is_null() || width == 0 || height == 0 {
+        return std::ptr::null_mut();
+    }
+    let stride = (bytes_per_row as usize).max((width as usize) * 4);
+    let slice = std::slice::from_raw_parts(bgra_ptr, stride * (height as usize));
+    let Ok(mut guard) = (*engine).inner.lock() else {
+        return std::ptr::null_mut();
+    };
+    let tel = guard.guider.step_bgra(slice, width, height, bytes_per_row);
+    to_c_json(&tel)
 }

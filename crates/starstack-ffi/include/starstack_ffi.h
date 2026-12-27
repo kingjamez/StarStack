@@ -93,6 +93,21 @@ uint32_t starstack_planetary_copy_preview_jpeg(StarStackEngine *engine, uint8_t 
 uint32_t starstack_planetary_render_export_png16(StarStackEngine *engine);
 uint32_t starstack_planetary_copy_export_png16(StarStackEngine *engine, uint8_t *out_buf, uint32_t out_cap);
 
+// Shared Telescope Target-Centering Guider (PHD2 Multi-Star + Planetary Disk)
+bool starstack_guider_set_config_json(StarStackEngine *engine, const char *json_str);
+char *starstack_guider_start_calibration(StarStackEngine *engine);
+char *starstack_guider_start_guiding(StarStackEngine *engine);
+char *starstack_guider_stop(StarStackEngine *engine);
+void starstack_guider_recenter_lock(StarStackEngine *engine);
+char *starstack_guider_get_telemetry(StarStackEngine *engine);
+char *starstack_guider_step_bgra(
+    StarStackEngine *engine,
+    const uint8_t *bgra_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row
+);
+
 #ifdef __cplusplus
 }
 #endif

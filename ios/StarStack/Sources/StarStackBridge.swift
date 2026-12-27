@@ -223,4 +223,45 @@ final class StarStackBridge: @unchecked Sendable {
         guard copied == len else { return nil }
         return buf
     }
+
+    // MARK: - Shared Telescope Target-Centering Guider (PHD2 Multi-Star + Planetary)
+
+    @discardableResult
+    func setGuiderConfig(_ cfg: GuideConfigModel) -> Bool {
+        guard let data = try? JSONEncoder().encode(cfg),
+              let str = String(data: data, encoding: .utf8) else { return false }
+        return str.withCString { starstack_guider_set_config_json(handle, $0) }
+    }
+
+    func startGuiderCalibration() -> GuideTelemetryModel? {
+        decodeJSON(starstack_guider_start_calibration(handle))
+    }
+
+    func startGuider() -> GuideTelemetryModel? {
+        decodeJSON(starstack_guider_start_guiding(handle))
+    }
+
+    func stopGuider() -> GuideTelemetryModel? {
+        decodeJSON(starstack_guider_stop(handle))
+    }
+
+    func recenterGuiderLock() {
+        starstack_guider_recenter_lock(handle)
+    }
+
+    func guiderTelemetry() -> GuideTelemetryModel? {
+        decodeJSON(starstack_guider_get_telemetry(handle))
+    }
+
+    func stepGuiderBGRA(_ pixelBuffer: CVPixelBuffer) -> GuideTelemetryModel? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            return nil
+        }
+        let w = UInt32(CVPixelBufferGetWidth(pixelBuffer))
+        let h = UInt32(CVPixelBufferGetHeight(pixelBuffer))
+        let bpr = UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
+        return decodeJSON(starstack_guider_step_bgra(handle, base, w, h, bpr))
+    }
 }

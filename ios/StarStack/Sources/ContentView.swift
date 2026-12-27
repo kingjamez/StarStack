@@ -90,6 +90,41 @@ struct ContentView: View {
 
                 Spacer(minLength: 4)
 
+                // Compact live Guider status badge (tap to jump straight to Guide tab!)
+                Button {
+                    drawerExpanded = true
+                    if vm.imagingMode == .planetary {
+                        planetaryTab = .guide
+                    } else {
+                        dsoTab = .guide
+                    }
+                } label: {
+                    let gState = vm.guideTelemetry.state
+                    let label: String = {
+                        switch gState {
+                        case .idle: return "GUIDE"
+                        case .calibratingEast: return "CAL E"
+                        case .calibratingNorth: return "CAL N"
+                        case .guiding: return String(format: "G %.1fpx", vm.guideTelemetry.total_rms_px)
+                        }
+                    }()
+                    let col: Color = gState == .guiding ? good : (gState.isCalibrating ? accent : fgDim)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(gState.isActive ? col : fgDim.opacity(0.4))
+                            .frame(width: 6, height: 6)
+                        Text(label)
+                            .font(.caption2.monospaced().bold())
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background(panel)
+                    .overlay(Capsule().stroke(gState.isActive ? col : border, lineWidth: 1))
+                    .clipShape(Capsule())
+                    .foregroundColor(col)
+                }
+                .buttonStyle(.plain)
+
                 if activeStackedImage != nil {
                     Button {
                         vm.showRawLivePreview.toggle()
@@ -534,6 +569,8 @@ struct ContentView: View {
                                 planetaryStackTab
                             case .wavelets:
                                 planetaryWaveletsTab
+                            case .guide:
+                                mountGuiderTab
                             }
                         }
                         .padding(.horizontal, 14)
@@ -560,6 +597,8 @@ struct ContentView: View {
                                 stretchTabContent
                             case .calibrate:
                                 calibrateTabContent
+                            case .guide:
+                                mountGuiderTab
                             }
                         }
                         .padding(.horizontal, 14)
@@ -1220,6 +1259,279 @@ struct ContentView: View {
                     Button { vm.clearFlat() } label: {
                         Image(systemName: "xmark.circle").foregroundColor(fgDim)
                     }.buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared Telescope Target-Centering Guider Tab (PHD2 Multi-Star + Planetary Disk)
+    private var mountGuiderTab: some View {
+        VStack(spacing: 10) {
+            // Mode Switcher: Multi-Star (PHD2) vs Planetary Disk
+            HStack {
+                Text("Tracking Mode")
+                    .font(.caption.bold())
+                Spacer()
+                Picker("Track Mode", selection: $vm.guideConfig.track_mode) {
+                    ForEach(GuideTrackModeModel.allCases) { m in
+                        Text(m.displayName).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 235)
+            }
+
+            // Primary Guider Actions: Auto-Calibrate + Start/Stop Guiding + Re-Center
+            HStack(spacing: 8) {
+                Button {
+                    vm.toggleGuider()
+                } label: {
+                    let isOn = vm.guideTelemetry.state.isActive
+                    HStack(spacing: 5) {
+                        Image(systemName: isOn ? "stop.fill" : "scope")
+                        Text(isOn ? "Stop Guide" : "Start Guide")
+                    }
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background((isOn ? Color.red : good).opacity(0.22))
+                    .foregroundColor(isOn ? Color.red : good)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(isOn ? Color.red : good, lineWidth: 1.2))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    vm.startGuiderCalibration()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                        Text(vm.guideTelemetry.calibration.calibrated ? "Re-Cal" : "Auto-Cal")
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(accent.opacity(0.20))
+                    .foregroundColor(accent)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(accent, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+
+                if vm.guideTelemetry.state == .guiding {
+                    Button {
+                        vm.recenterGuiderLock()
+                    } label: {
+                        Image(systemName: "dot.scope")
+                            .font(.caption.bold())
+                            .padding(8)
+                            .background(Color.black.opacity(0.55))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(border, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Live PHD2-Style RA / Dec Drift Graph & RMS Readout
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(String(
+                        format: "RA RMS %.1fpx · Dec RMS %.1fpx · %d★",
+                        vm.guideTelemetry.ra_rms_px,
+                        vm.guideTelemetry.dec_rms_px,
+                        vm.guideTelemetry.matched_stars
+                    ))
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(fg)
+                    Spacer()
+                    Text(vm.guideTelemetry.calibration.calibrated
+                         ? String(format: "PA %.0f° ✓", vm.guideTelemetry.calibration.camera_angle_deg)
+                         : "Uncalibrated")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(vm.guideTelemetry.calibration.calibrated ? good : fgDim)
+                }
+
+                GeometryReader { g in
+                    let hist = vm.guideTelemetry.history
+                    let midY = g.size.height * 0.5
+                    let maxScale = max(12.0, vm.guideConfig.deadband_px * 3.0)
+                    let dbFrac = CGFloat(min(0.45, vm.guideConfig.deadband_px / maxScale))
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.black.opacity(0.68))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
+
+                        // Deadband safe band
+                        Rectangle()
+                            .fill(good.opacity(0.10))
+                            .frame(height: g.size.height * dbFrac)
+
+                        // Center zero rail
+                        Path { p in
+                            p.move(to: CGPoint(x: 0, y: midY))
+                            p.addLine(to: CGPoint(x: g.size.width, y: midY))
+                        }
+                        .stroke(border, style: StrokeStyle(lineWidth: 0.8, dash: [4, 4]))
+
+                        if hist.count >= 2 {
+                            // RA error curve (cyan/blue)
+                            Path { p in
+                                for (i, pt) in hist.enumerated() {
+                                    let x = g.size.width * CGFloat(i) / CGFloat(max(1, hist.count - 1))
+                                    let norm = max(-1.0, min(1.0, pt.ra_err_px / maxScale))
+                                    let y = midY - CGFloat(norm) * (midY - 4)
+                                    if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
+                                    else { p.addLine(to: CGPoint(x: x, y: y)) }
+                                }
+                            }
+                            .stroke(Color.cyan, lineWidth: 1.6)
+
+                            // Dec error curve (orange/red)
+                            Path { p in
+                                for (i, pt) in hist.enumerated() {
+                                    let x = g.size.width * CGFloat(i) / CGFloat(max(1, hist.count - 1))
+                                    let norm = max(-1.0, min(1.0, pt.dec_err_px / maxScale))
+                                    let y = midY - CGFloat(norm) * (midY - 4)
+                                    if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
+                                    else { p.addLine(to: CGPoint(x: x, y: y)) }
+                                }
+                            }
+                            .stroke(Color.orange, lineWidth: 1.6)
+                        } else {
+                            Text(vm.guideTelemetry.status)
+                                .font(.caption2)
+                                .foregroundColor(fgDim)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 8)
+                        }
+                    }
+                }
+                .frame(height: 62)
+
+                HStack {
+                    Text("RA (Cyan) · Dec (Orange)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(fgDim)
+                    Spacer()
+                    Text(vm.lastMountPulseLog)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(good)
+                        .lineLimit(1)
+                }
+            }
+
+            Divider().background(border)
+
+            // Configurable Cadence, Deadband, Aggressiveness & Max Pulse
+            sliderRow(
+                title: "Guide Cadence",
+                valueText: String(format: "%.1fs", vm.guideConfig.cadence_seconds),
+                value: $vm.guideConfig.cadence_seconds,
+                range: 0.5...10.0
+            )
+            sliderRow(
+                title: "Deadband",
+                valueText: String(format: "%.1f px", vm.guideConfig.deadband_px),
+                value: $vm.guideConfig.deadband_px,
+                range: 1.0...25.0
+            )
+            sliderRow(
+                title: "Aggressiveness",
+                valueText: String(format: "%.0f%%", vm.guideConfig.aggressiveness * 100),
+                value: $vm.guideConfig.aggressiveness,
+                range: 0.15...1.0
+            )
+            sliderRow(
+                title: "Hysteresis",
+                valueText: String(format: "%.0f%%", vm.guideConfig.hysteresis * 100),
+                value: $vm.guideConfig.hysteresis,
+                range: 0.0...0.50
+            )
+
+            HStack(spacing: 12) {
+                Toggle("Inv RA", isOn: $vm.guideConfig.invert_ra).font(.caption2.bold())
+                Toggle("Inv Dec", isOn: $vm.guideConfig.invert_dec).font(.caption2.bold())
+            }
+
+            Divider().background(border)
+
+            // Mount Protocol & Connection Controls (LX200 / INDI / Alpaca / Dry-Run)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Mount Control")
+                        .font(.caption.bold())
+                    Spacer()
+                    Picker("Protocol", selection: Binding(
+                        get: { vm.mountConfig.proto },
+                        set: { vm.selectMountProtocol($0) }
+                    )) {
+                        ForEach(MountProtocolType.allCases) { p in
+                            Text(p.rawValue).tag(p)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                if vm.mountConfig.proto != .dryRun {
+                    HStack(spacing: 8) {
+                        TextField("Mount IP (e.g. 192.168.4.1)", text: $vm.mountConfig.host)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("Port", value: $vm.mountConfig.port, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.numberPad)
+                            .font(.caption.monospaced())
+                            .frame(width: 72)
+                        Button(vm.mountConnected ? "Reconnect" : "Connect") {
+                            vm.connectMount()
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(accent.opacity(0.22))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(accent, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if vm.mountConfig.proto == .indi {
+                    TextField("INDI Device Name (e.g. EQMod Mount)", text: $vm.mountConfig.indiDeviceName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospaced())
+                        .autocorrectionDisabled()
+                }
+
+                HStack {
+                    Circle()
+                        .fill(vm.mountConnected ? good : accent)
+                        .frame(width: 7, height: 7)
+                    Text(vm.mountStatusText)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(fgDim)
+                    Spacer()
+                }
+
+                // Manual Test Nudge Buttons (verify mount moves before calibrating!)
+                HStack(spacing: 8) {
+                    Text("Test Nudge (500ms):")
+                        .font(.caption2)
+                        .foregroundColor(fgDim)
+                    Spacer()
+                    ForEach([("W", -500, 0), ("E", 500, 0), ("N", 0, 500), ("S", 0, -500)], id: \.0) { dir, rMs, dMs in
+                        Button(dir) {
+                            vm.sendManualMountNudge(raMs: rMs, decMs: dMs)
+                        }
+                        .font(.caption2.monospaced().bold())
+                        .frame(width: 32, height: 26)
+                        .background(Color.black.opacity(0.6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }

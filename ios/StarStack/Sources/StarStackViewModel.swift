@@ -28,6 +28,25 @@ final class StarStackViewModel: ObservableObject {
         didSet { schedulePlanetaryRerender() }
     }
 
+    // Shared Telescope Target-Centering Guider (PHD2 Multi-Star + Planetary Disk)
+    @Published var guideConfig = GuideConfigModel() {
+        didSet {
+            activeGuideCadence = guideConfig.cadence_seconds
+            syncGuiderConfigToEngine()
+            saveMountAndGuidePrefs()
+        }
+    }
+    @Published var guideTelemetry: GuideTelemetryModel = .idle
+    @Published var mountConfig = MountConnectionConfig() {
+        didSet {
+            activeMountConfig = mountConfig
+            saveMountAndGuidePrefs()
+        }
+    }
+    @Published var mountConnected: Bool = true
+    @Published var mountStatusText: String = "Dry-Run ready (pulses logged, no mount)"
+    @Published var lastMountPulseLog: String = "No pulses sent yet"
+
     @Published var liveFocusStars: Int = 0
     @Published var liveFocusFwhm: Double? = nil
     @Published var liveGyroRms: Double = 0.0
@@ -58,6 +77,7 @@ final class StarStackViewModel: ObservableObject {
     @Published var lockWhiteBalance: Bool = true
 
     let cameraManager = CameraManager()
+    private let mountClient = MountClient()
     private let bridge: StarStackBridge?
     private let renderQueue = DispatchQueue(label: "com.starstack.render", qos: .userInitiated)
     private var rerenderWorkItem: DispatchWorkItem?
@@ -68,20 +88,65 @@ final class StarStackViewModel: ObservableObject {
     private var planetaryRecStartTime: CFTimeInterval = 0
     private var planetaryFpsWindowStart: CFTimeInterval = 0
     private var planetaryFpsFrames: Int = 0
+    private let mountPrefsKey = "starstack.mount.config.v1"
+    private let guidePrefsKey = "starstack.guide.config.v1"
+    private var isLoadingPrefs = true
 
     nonisolated(unsafe) private var activeImagingMode: ImagingMode = .deepSky
     nonisolated(unsafe) private var activeRunState: CaptureRunState = .framing
     nonisolated(unsafe) private var activePlanetaryRec: Bool = false
+    nonisolated(unsafe) private var activeGuiderEnabled: Bool = false
+    nonisolated(unsafe) private var activeGuideCadence: Double = 2.0
+    nonisolated(unsafe) private var guiderNextAllowedTime: CFTimeInterval = 0
+    nonisolated(unsafe) private var activeMountConfig = MountConnectionConfig()
     nonisolated(unsafe) private var isBusyProcessingFrame = false
 
     init() {
         self.bridge = StarStackBridge()
+        loadMountAndGuidePrefs()
+        bindMountClient()
         bindCamera()
         syncConfigToEngine()
         syncParamsToEngine()
         syncPlanetaryConfigToEngine()
         syncPlanetaryParamsToEngine()
+        syncGuiderConfigToEngine()
         cameraManager.startCamera()
+    }
+
+    private func bindMountClient() {
+        mountClient.onStatusChange = { [weak self] connected, msg in
+            self?.mountConnected = connected
+            self?.mountStatusText = msg
+        }
+        mountClient.connect(config: mountConfig)
+    }
+
+    private func loadMountAndGuidePrefs() {
+        let defaults = UserDefaults.standard
+        let dec = JSONDecoder()
+        if let d = defaults.data(forKey: mountPrefsKey),
+           let cfg = try? dec.decode(MountConnectionConfig.self, from: d) {
+            mountConfig = cfg
+            activeMountConfig = cfg
+        }
+        if let d = defaults.data(forKey: guidePrefsKey),
+           let cfg = try? dec.decode(GuideConfigModel.self, from: d) {
+            guideConfig = cfg
+            activeGuideCadence = cfg.cadence_seconds
+        }
+        isLoadingPrefs = false
+    }
+
+    private func saveMountAndGuidePrefs() {
+        guard !isLoadingPrefs else { return }
+        let enc = JSONEncoder()
+        if let d = try? enc.encode(mountConfig) {
+            UserDefaults.standard.set(d, forKey: mountPrefsKey)
+        }
+        if let d = try? enc.encode(guideConfig) {
+            UserDefaults.standard.set(d, forKey: guidePrefsKey)
+        }
     }
 
     func switchImagingMode(_ mode: ImagingMode) {
@@ -94,6 +159,9 @@ final class StarStackViewModel: ObservableObject {
 
         if mode == .planetary {
             // Switch to fast planetary shutter (1/125s, ISO 160) & 60 fps pipeline
+            if !guideTelemetry.state.isActive {
+                guideConfig.track_mode = .planetaryDisk
+            }
             autoExposure = false
             exposureSeconds = 0.008
             isoValue = 160
@@ -103,6 +171,9 @@ final class StarStackViewModel: ObservableObject {
             cameraManager.setHighSpeedPlanetaryMode(true)
         } else {
             // Switch back to Deep Sky long-exposure `.photo` pipeline (0.85s, ISO 3200)
+            if !guideTelemetry.state.isActive {
+                guideConfig.track_mode = .multiStarPhd2
+            }
             autoExposure = false
             exposureSeconds = 0.85
             isoValue = 3200
@@ -125,6 +196,34 @@ final class StarStackViewModel: ObservableObject {
         cameraManager.onColorFrame = { [weak self] pb, actualExp, gyro in
             guard let self, let bridge = self.bridge else { return }
             let now = CACurrentMediaTime()
+
+            // MARK: Periodic Mount Target-Centering Guider Tick (works in BOTH Deep Sky & Planetary!)
+            if self.activeGuiderEnabled && now >= self.guiderNextAllowedTime && !self.isBusyProcessingFrame {
+                self.isBusyProcessingFrame = true
+                let gTel = bridge.stepGuiderBGRA(pb)
+                self.isBusyProcessingFrame = false
+                if let gTel {
+                    let raMs = Int(gTel.pulse.ra_ms)
+                    let decMs = Int(gTel.pulse.dec_ms)
+                    let maxPulseSec = Double(max(abs(raMs), abs(decMs))) / 1000.0
+                    let minWait = gTel.state.isCalibrating ? max(1.2, maxPulseSec + 0.55) : max(self.activeGuideCadence, maxPulseSec + 0.35)
+                    self.guiderNextAllowedTime = now + minWait
+                    if !gTel.state.isActive {
+                        self.activeGuiderEnabled = false
+                    }
+                    if raMs != 0 || decMs != 0 {
+                        let mCfg = self.activeMountConfig
+                        self.mountClient.sendPulse(raMs: raMs, decMs: decMs, config: mCfg) { [weak self] logMsg in
+                            DispatchQueue.main.async {
+                                self?.lastMountPulseLog = logMsg
+                            }
+                        }
+                    }
+                    DispatchQueue.main.async {
+                        self.guideTelemetry = gTel
+                    }
+                }
+            }
 
             // MARK: Planetary / Lunar 60fps Path
             if self.activeImagingMode == .planetary {
@@ -433,6 +532,95 @@ final class StarStackViewModel: ObservableObject {
                 self.planetaryFPS = 0
                 self.showToast("Planetary capture cleared")
             }
+        }
+    }
+
+    // MARK: - Telescope Target-Centering Guider & Mount Actions
+
+    func connectMount() {
+        mountClient.connect(config: mountConfig)
+    }
+
+    func disconnectMount() {
+        stopGuider()
+        mountClient.disconnect()
+    }
+
+    func selectMountProtocol(_ proto: MountProtocolType) {
+        mountConfig.proto = proto
+        if proto != .dryRun {
+            mountConfig.port = proto.defaultPort
+        }
+        mountClient.connect(config: mountConfig)
+    }
+
+    func startGuiderCalibration() {
+        let cfg = guideConfig
+        renderQueue.async { [weak self] in
+            guard let self, let bridge = self.bridge else { return }
+            _ = bridge.setGuiderConfig(cfg)
+            let tel = bridge.startGuiderCalibration()
+            self.guiderNextAllowedTime = 0
+            self.activeGuiderEnabled = true
+            DispatchQueue.main.async {
+                if let tel { self.guideTelemetry = tel }
+                self.showToast("Auto-calibrating East & North...")
+            }
+        }
+    }
+
+    func toggleGuider() {
+        if guideTelemetry.state.isActive {
+            stopGuider()
+        } else {
+            let cfg = guideConfig
+            renderQueue.async { [weak self] in
+                guard let self, let bridge = self.bridge else { return }
+                _ = bridge.setGuiderConfig(cfg)
+                let tel = bridge.startGuider()
+                self.guiderNextAllowedTime = 0
+                self.activeGuiderEnabled = true
+                DispatchQueue.main.async {
+                    if let tel { self.guideTelemetry = tel }
+                    self.showToast("Target-centering guider ON")
+                }
+            }
+        }
+    }
+
+    func stopGuider() {
+        activeGuiderEnabled = false
+        renderQueue.async { [weak self] in
+            guard let self, let tel = self.bridge?.stopGuider() else { return }
+            DispatchQueue.main.async {
+                self.guideTelemetry = tel
+            }
+        }
+    }
+
+    func recenterGuiderLock() {
+        renderQueue.async { [weak self] in
+            self?.bridge?.recenterGuiderLock()
+            DispatchQueue.main.async {
+                self?.showToast("Re-locked current position as center")
+            }
+        }
+    }
+
+    func sendManualMountNudge(raMs: Int, decMs: Int) {
+        let cfg = mountConfig
+        mountClient.sendPulse(raMs: raMs, decMs: decMs, config: cfg) { [weak self] logMsg in
+            DispatchQueue.main.async {
+                self?.lastMountPulseLog = logMsg
+                self?.showToast(logMsg)
+            }
+        }
+    }
+
+    private func syncGuiderConfigToEngine() {
+        let cfg = guideConfig
+        renderQueue.async { [weak self] in
+            _ = self?.bridge?.setGuiderConfig(cfg)
         }
     }
 

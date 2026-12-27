@@ -18,3 +18,10 @@ A standalone SwiftUI + Rust 32-bit float RGB live-stacking app designed to push 
 # 2. Open in Xcode
 open ios/StarStack/StarStack.xcodeproj
 ```
+
+## Roadmap / TODO
+- [ ] **Shared Mount Target-Centering Guider (LX200 / INDI / Alpaca):** 10-second 2×2 auto-calibrating pulse guider using live Deep-Sky & Planetary `(dx, dy)` drift on a configurable `1–5s` cadence to keep targets centered in the eyepiece / ROI box.
+- [ ] **Auto-Focus via Telescope / Focuser Control:** V-curve HFR/FWHM auto-focus routine commanding motorized focusers over LX200 (`:F+`/`:F-`), INDI (`ABS_FOCUS_POSITION`), or ASCOM Alpaca Focuser.
+- [ ] **Multi-Star Diameter (HFR) Focus Meter:** Live multi-star disc diameter overlay tracking the smallest achieved disc size on screen with clear visual/audio/haptic in-focus lock feedback.
+- [ ] **Bahtinov Mask Live Analyzer:** Real-time diffraction spike detection measuring center-spike offset error (in pixels & critical focus zone units) with directional "Focus In / Out" indicator.
+- [ ] **Printable Bahtinov Mask Generator:** Built-in generator taking telescope aperture, focal length, central obstruction, and Bahtinov factor to export a 1:1 scale printable PDF / SVG directly from the app.

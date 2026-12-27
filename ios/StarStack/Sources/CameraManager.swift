@@ -15,7 +15,9 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private let videoQueue = DispatchQueue(label: "com.starstack.camera.frames", qos: .userInitiated)
     private var activeDevice: AVCaptureDevice?
     private var configuredDeviceID: String?
+    private var configuredHighSpeed: Bool = false
     private var sessionStartedAt: CFTimeInterval = 0
+    private var highSpeedPlanetaryMode: Bool = false
 
     // CoreMotion rolling gyro RMS (0.33s window) for lucky-imaging shake rejection
     private let motionManager = CMMotionManager()
@@ -155,7 +157,14 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
     func switchLens(_ lens: AvailableLens) {
         DispatchQueue.main.async { self.selectedLens = lens }
-        configureSession(lens: lens)
+        configureSession(lens: lens, highSpeed: highSpeedPlanetaryMode)
+    }
+
+    /// Switch cleanly between Deep Sky (`.photo` 4:3 long exposure up to 0.85s) and Planetary
+    /// (60 fps high-speed fast-shutter `1/2000s..1/15s` video pipeline).
+    func setHighSpeedPlanetaryMode(_ enabled: Bool) {
+        highSpeedPlanetaryMode = enabled
+        configureSession(lens: selectedLens ?? availableLenses.first, highSpeed: enabled)
     }
 
     func applyCameraControls() {
@@ -201,8 +210,10 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
                 // Exposure & ISO
                 let fmt = device.activeFormat
-                let minD = max(0.002, CMTimeGetSeconds(fmt.minExposureDuration))
-                let maxD = min(0.85, CMTimeGetSeconds(fmt.maxExposureDuration) * 0.90)
+                let minD = max(0.0005, CMTimeGetSeconds(fmt.minExposureDuration))
+                let maxD = self.highSpeedPlanetaryMode
+                    ? min(0.066, CMTimeGetSeconds(fmt.maxExposureDuration))
+                    : min(0.85, CMTimeGetSeconds(fmt.maxExposureDuration) * 0.90)
                 if isAuto {
                     if device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
@@ -229,7 +240,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         }
     }
 
-    private func configureSession(lens: AvailableLens?) {
+    private func configureSession(lens: AvailableLens?, highSpeed: Bool = false) {
         sessionQueue.async {
             let device: AVCaptureDevice?
             if let lens, let matched = AVCaptureDevice(uniqueID: lens.deviceID) {
@@ -240,6 +251,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             guard let device else { return }
 
             let needsReconfigure = (self.configuredDeviceID != device.uniqueID)
+                || (self.configuredHighSpeed != highSpeed)
                 || self.session.inputs.isEmpty
                 || self.session.outputs.isEmpty
 
@@ -248,10 +260,18 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                     self.session.stopRunning()
                 }
                 self.session.beginConfiguration()
-                if self.session.canSetSessionPreset(.photo) {
-                    self.session.sessionPreset = .photo
-                } else if self.session.canSetSessionPreset(.high) {
-                    self.session.sessionPreset = .high
+                if highSpeed {
+                    if self.session.canSetSessionPreset(.hd1920x1080) {
+                        self.session.sessionPreset = .hd1920x1080
+                    } else if self.session.canSetSessionPreset(.high) {
+                        self.session.sessionPreset = .high
+                    }
+                } else {
+                    if self.session.canSetSessionPreset(.photo) {
+                        self.session.sessionPreset = .photo
+                    } else if self.session.canSetSessionPreset(.high) {
+                        self.session.sessionPreset = .high
+                    }
                 }
 
                 for input in self.session.inputs { self.session.removeInput(input) }
@@ -286,7 +306,34 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                             conn.preferredVideoStabilizationMode = .off
                         }
                     }
+
+                    // In Planetary mode, enable native 60 fps if supported by the current format
+                    if highSpeed {
+                        let supports60 = device.activeFormat.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 59.0 }
+                        if !supports60 {
+                            if let fmt60 = device.formats.first(where: { fmt in
+                                let sub = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                                let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                                let okSub = (sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+                                let okFps = fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 59.0 }
+                                return okSub && dims.width == 1920 && dims.height == 1080 && okFps
+                            }) {
+                                try? device.lockForConfiguration()
+                                device.activeFormat = fmt60
+                                device.unlockForConfiguration()
+                            }
+                        }
+                        if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 59.0 }) {
+                            try? device.lockForConfiguration()
+                            let fps60 = CMTime(value: 1, timescale: 60)
+                            device.activeVideoMinFrameDuration = fps60
+                            device.activeVideoMaxFrameDuration = fps60
+                            device.unlockForConfiguration()
+                        }
+                    }
+
                     self.configuredDeviceID = device.uniqueID
+                    self.configuredHighSpeed = highSpeed
                 } catch {
                     print("[StarStackCam] Config error: \(error)")
                     self.session.commitConfiguration()
@@ -296,11 +343,13 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             }
 
             let fmt = device.activeFormat
-            let minD = max(0.002, CMTimeGetSeconds(fmt.minExposureDuration))
-            let maxD = min(0.85, CMTimeGetSeconds(fmt.maxExposureDuration) * 0.90)
+            let minD = max(0.0005, CMTimeGetSeconds(fmt.minExposureDuration))
+            let maxD = highSpeed
+                ? min(0.066, CMTimeGetSeconds(fmt.maxExposureDuration))
+                : min(0.85, CMTimeGetSeconds(fmt.maxExposureDuration) * 0.90)
             let minI = fmt.minISO
             let maxI = fmt.maxISO
-            let maxZ = min(4.0, fmt.videoMaxZoomFactor)
+            let maxZ = min(6.0, fmt.videoMaxZoomFactor)
 
             DispatchQueue.main.async {
                 self.minExposureSeconds = minD

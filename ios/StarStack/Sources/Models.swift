@@ -99,3 +99,92 @@ enum DrawerTab: String, CaseIterable, Identifiable {
     case calibrate = "Calibrate"
     var id: String { rawValue }
 }
+
+enum ImagingMode: String, CaseIterable, Identifiable {
+    case deepSky = "Deep Sky"
+    case planetary = "Planetary"
+    var id: String { rawValue }
+}
+
+enum PlanetaryDrawerTab: String, CaseIterable, Identifiable {
+    case capture = "Capture"
+    case stack = "Stack"
+    case wavelets = "Wavelets & RGB"
+    var id: String { rawValue }
+}
+
+enum PlanetaryTargetModeModel: String, Codable, CaseIterable, Identifiable {
+    case planetAutoTrack = "PlanetAutoTrack"
+    case lunarSurface = "LunarSurface"
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .planetAutoTrack: return "Planet (Auto-Track)"
+        case .lunarSurface: return "Lunar Surface"
+        }
+    }
+}
+
+struct PlanetaryCaptureConfigModel: Codable, Equatable {
+    var target_mode: PlanetaryTargetModeModel = .planetAutoTrack
+    var roi_size: UInt32 = 320
+    var max_kept_frames: Int = 360
+    var stack_top_percent: Float = 30.0
+    var drizzle_15x: Bool = false
+}
+
+struct PlanetaryProcessParamsModel: Codable, Equatable {
+    var wavelet_fine: Float = 0.45
+    var wavelet_medium: Float = 0.55
+    var wavelet_coarse: Float = 0.25
+    var denoise: Float = 0.25
+    var red_shift_x: Float = 0.0
+    var red_shift_y: Float = 0.0
+    var blue_shift_x: Float = 0.0
+    var blue_shift_y: Float = 0.0
+    var gamma: Float = 1.0
+    var brightness: Float = 1.0
+    var contrast: Float = 1.05
+    var saturation: Float = 1.15
+    var auto_white_balance: Bool = true
+}
+
+struct PlanetaryTelemetryModel: Codable {
+    let captured_frames: Int
+    let kept_frames: Int
+    let stacked_frames: Int
+    let roi_size: UInt32
+    let master_width: UInt32
+    let master_height: UInt32
+    let current_sharpness: Float
+    let best_sharpness: Float
+    let roi_center_norm_x: Float
+    let roi_center_norm_y: Float
+    let roi_width_norm: Float
+    let roi_height_norm: Float
+    let drift_dx_px: Double
+    let drift_dy_px: Double
+    let target_locked: Bool
+    let quality_curve: [Float]
+    let status: String
+
+    static let empty = PlanetaryTelemetryModel(
+        captured_frames: 0,
+        kept_frames: 0,
+        stacked_frames: 0,
+        roi_size: 320,
+        master_width: 0,
+        master_height: 0,
+        current_sharpness: 0,
+        best_sharpness: 0,
+        roi_center_norm_x: 0.5,
+        roi_center_norm_y: 0.5,
+        roi_width_norm: 0.3,
+        roi_height_norm: 0.3,
+        drift_dx_px: 0,
+        drift_dy_px: 0,
+        target_locked: false,
+        quality_curve: [],
+        status: "Frame Jupiter, Saturn, or Moon & tap RECORD BURST"
+    )
+}

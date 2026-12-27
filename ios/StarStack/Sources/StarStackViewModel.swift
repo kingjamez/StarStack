@@ -6,12 +6,27 @@ import UIKit
 
 @MainActor
 final class StarStackViewModel: ObservableObject {
+    @Published var imagingMode: ImagingMode = .deepSky
     @Published var runState: CaptureRunState = .framing
     @Published var telemetry: StackTelemetryModel = .empty
     @Published var stackedImage: UIImage? = nil
     @Published var showRawLivePreview: Bool = false
     @Published var showEyepieceReticle: Bool = true
     @Published var redNightChrome: Bool = true
+
+    // Planetary / Lunar Lucky-Imaging State
+    @Published var isPlanetaryRecording: Bool = false
+    @Published var isPlanetaryStacking: Bool = false
+    @Published var planetaryTelemetry: PlanetaryTelemetryModel = .empty
+    @Published var planetaryImage: UIImage? = nil
+    @Published var planetaryFPS: Double = 0.0
+    @Published var planetaryRecordSeconds: Double = 0.0
+    @Published var planetaryConfig = PlanetaryCaptureConfigModel() {
+        didSet { syncPlanetaryConfigToEngine() }
+    }
+    @Published var planetaryParams = PlanetaryProcessParamsModel() {
+        didSet { schedulePlanetaryRerender() }
+    }
 
     @Published var liveFocusStars: Int = 0
     @Published var liveFocusFwhm: Double? = nil
@@ -32,24 +47,31 @@ final class StarStackViewModel: ObservableObject {
     @Published var autoExposure: Bool = false
     @Published var exposureSeconds: Double = 0.85
     @Published var isoValue: Float = 3200
-    @Published var minExposureSeconds: Double = 0.005
+    @Published var minExposureSeconds: Double = 0.0005
     @Published var maxExposureSeconds: Double = 0.85
     @Published var minISO: Float = 54
     @Published var maxISO: Float = 6400
     @Published var manualFocus: Bool = true
     @Published var focusPosition: Float = 1.0
     @Published var videoZoomFactor: CGFloat = 1.0
-    @Published var maxZoomFactor: CGFloat = 3.0
+    @Published var maxZoomFactor: CGFloat = 4.0
     @Published var lockWhiteBalance: Bool = true
 
     let cameraManager = CameraManager()
     private let bridge: StarStackBridge?
     private let renderQueue = DispatchQueue(label: "com.starstack.render", qos: .userInitiated)
     private var rerenderWorkItem: DispatchWorkItem?
+    private var planetaryRerenderWorkItem: DispatchWorkItem?
     private var lastFrameProcessTime: CFTimeInterval = 0
     private var lastFocusMeasureTime: CFTimeInterval = 0
+    private var lastPlanetaryUITick: CFTimeInterval = 0
+    private var planetaryRecStartTime: CFTimeInterval = 0
+    private var planetaryFpsWindowStart: CFTimeInterval = 0
+    private var planetaryFpsFrames: Int = 0
 
+    nonisolated(unsafe) private var activeImagingMode: ImagingMode = .deepSky
     nonisolated(unsafe) private var activeRunState: CaptureRunState = .framing
+    nonisolated(unsafe) private var activePlanetaryRec: Bool = false
     nonisolated(unsafe) private var isBusyProcessingFrame = false
 
     init() {
@@ -57,7 +79,38 @@ final class StarStackViewModel: ObservableObject {
         bindCamera()
         syncConfigToEngine()
         syncParamsToEngine()
+        syncPlanetaryConfigToEngine()
+        syncPlanetaryParamsToEngine()
         cameraManager.startCamera()
+    }
+
+    func switchImagingMode(_ mode: ImagingMode) {
+        guard mode != imagingMode else { return }
+        setRunState(.framing)
+        stopPlanetaryRecording()
+        imagingMode = mode
+        activeImagingMode = mode
+        showRawLivePreview = false
+
+        if mode == .planetary {
+            // Switch to fast planetary shutter (1/125s, ISO 160) & 60 fps pipeline
+            autoExposure = false
+            exposureSeconds = 0.008
+            isoValue = 160
+            cameraManager.autoExposure = false
+            cameraManager.exposureSeconds = 0.008
+            cameraManager.isoValue = 160
+            cameraManager.setHighSpeedPlanetaryMode(true)
+        } else {
+            // Switch back to Deep Sky long-exposure `.photo` pipeline (0.85s, ISO 3200)
+            autoExposure = false
+            exposureSeconds = 0.85
+            isoValue = 3200
+            cameraManager.autoExposure = false
+            cameraManager.exposureSeconds = 0.85
+            cameraManager.isoValue = 3200
+            cameraManager.setHighSpeedPlanetaryMode(false)
+        }
     }
 
     private func bindCamera() {
@@ -72,11 +125,56 @@ final class StarStackViewModel: ObservableObject {
         cameraManager.onColorFrame = { [weak self] pb, actualExp, gyro in
             guard let self, let bridge = self.bridge else { return }
             let now = CACurrentMediaTime()
-            let state = self.activeRunState
 
+            // MARK: Planetary / Lunar 60fps Path
+            if self.activeImagingMode == .planetary {
+                if self.activePlanetaryRec {
+                    // High-speed uncompressed ROI capture & sharpness scoring on every frame!
+                    guard !self.isBusyProcessingFrame else { return }
+                    self.isBusyProcessingFrame = true
+                    let tel = bridge.pushPlanetaryBGRA(pb)
+                    self.isBusyProcessingFrame = false
+
+                    self.planetaryFpsFrames += 1
+                    let dtFps = now - self.planetaryFpsWindowStart
+                    var computedFps: Double? = nil
+                    if dtFps >= 0.45 {
+                        computedFps = Double(self.planetaryFpsFrames) / dtFps
+                        self.planetaryFpsFrames = 0
+                        self.planetaryFpsWindowStart = now
+                    }
+                    // Throttle SwiftUI telemetry updates to ~10 Hz so 60 fps capture stays silky smooth
+                    if let tel, (now - self.lastPlanetaryUITick) >= 0.10 {
+                        self.lastPlanetaryUITick = now
+                        let elapsed = max(0, now - self.planetaryRecStartTime)
+                        DispatchQueue.main.async {
+                            self.planetaryTelemetry = tel
+                            self.planetaryRecordSeconds = elapsed
+                            if let fps = computedFps {
+                                self.planetaryFPS = fps
+                            }
+                        }
+                    }
+                } else {
+                    // Live planet/lunar auto-tracking reticle & sharpness focus assist at ~8 Hz
+                    guard !self.isBusyProcessingFrame, (now - self.lastPlanetaryUITick) >= 0.12 else { return }
+                    self.lastPlanetaryUITick = now
+                    self.isBusyProcessingFrame = true
+                    let tel = bridge.probePlanetaryBGRA(pb)
+                    self.isBusyProcessingFrame = false
+                    if let tel {
+                        DispatchQueue.main.async {
+                            self.planetaryTelemetry = tel
+                        }
+                    }
+                }
+                return
+            }
+
+            // MARK: Deep Sky Long-Exposure Live-Stack Path
+            let state = self.activeRunState
             switch state {
             case .framing:
-                // Lightweight live FWHM focus assist every 0.65s while framing
                 guard !self.isBusyProcessingFrame, (now - self.lastFocusMeasureTime) >= 0.65 else { return }
                 self.lastFocusMeasureTime = now
                 self.isBusyProcessingFrame = true
@@ -147,6 +245,8 @@ final class StarStackViewModel: ObservableObject {
             }
         }
     }
+
+    // MARK: - Deep Sky Actions
 
     private func setRunState(_ newState: CaptureRunState) {
         runState = newState
@@ -232,6 +332,112 @@ final class StarStackViewModel: ObservableObject {
         processParams = fresh
     }
 
+    // MARK: - Planetary / Lunar Actions
+
+    func togglePlanetaryRecording() {
+        if isPlanetaryRecording {
+            stopPlanetaryRecording()
+        } else {
+            startPlanetaryRecording()
+        }
+    }
+
+    func startPlanetaryRecording() {
+        showRawLivePreview = true
+        planetaryImage = nil
+        planetaryFPS = 0.0
+        planetaryRecordSeconds = 0.0
+        planetaryRecStartTime = CACurrentMediaTime()
+        planetaryFpsWindowStart = planetaryRecStartTime
+        planetaryFpsFrames = 0
+        let cfg = planetaryConfig
+        renderQueue.async { [weak self] in
+            guard let self, let bridge = self.bridge else { return }
+            _ = bridge.setPlanetaryConfig(cfg)
+            let tel = bridge.resetPlanetary()
+            DispatchQueue.main.async {
+                if let tel { self.planetaryTelemetry = tel }
+                self.isPlanetaryRecording = true
+                self.activePlanetaryRec = true
+            }
+        }
+    }
+
+    func stopPlanetaryRecording() {
+        guard isPlanetaryRecording else { return }
+        isPlanetaryRecording = false
+        activePlanetaryRec = false
+        renderQueue.async { [weak self] in
+            guard let self, let tel = self.bridge?.planetaryTelemetry() else { return }
+            DispatchQueue.main.async {
+                self.planetaryTelemetry = tel
+                self.showToast("Captured \(tel.captured_frames)f — kept top \(tel.kept_frames) sharpest!")
+            }
+        }
+    }
+
+    func stackBestPlanetaryFrames() {
+        guard !isPlanetaryStacking else { return }
+        stopPlanetaryRecording()
+        let keepPct = planetaryConfig.stack_top_percent
+        let drizzle = planetaryConfig.drizzle_15x
+        isPlanetaryStacking = true
+        showToast(String(format: "Aligning & stacking top %.0f%%...", keepPct))
+
+        let params = planetaryParams
+        renderQueue.async { [weak self] in
+            guard let self, let bridge = self.bridge else { return }
+            _ = bridge.setPlanetaryParams(params)
+            let tel = bridge.stackPlanetaryBest(keepPercent: keepPct, drizzle15x: drizzle)
+            let img = bridge.copyPlanetaryPreviewImage()
+            DispatchQueue.main.async {
+                self.isPlanetaryStacking = false
+                if let tel { self.planetaryTelemetry = tel }
+                if let img {
+                    self.planetaryImage = img
+                    self.showRawLivePreview = false
+                    self.showToast("Stacked \(tel?.stacked_frames ?? 0) sharpest frames!")
+                } else {
+                    self.showToast("Record a burst first!")
+                }
+            }
+        }
+    }
+
+    func autoPlanetaryRGBAlign() {
+        renderQueue.async { [weak self] in
+            guard let self, let bridge = self.bridge, let aligned = bridge.autoPlanetaryRGBAlign() else { return }
+            let img = bridge.copyPlanetaryPreviewImage()
+            let tel = bridge.planetaryTelemetry()
+            DispatchQueue.main.async {
+                self.planetaryParams = aligned
+                if let img { self.planetaryImage = img }
+                if let tel { self.planetaryTelemetry = tel }
+                self.showToast("Auto RGB Dispersion Align applied")
+            }
+        }
+    }
+
+    func resetPlanetaryParams() {
+        planetaryParams = PlanetaryProcessParamsModel()
+    }
+
+    func resetPlanetaryAll() {
+        stopPlanetaryRecording()
+        renderQueue.async { [weak self] in
+            guard let self, let tel = self.bridge?.resetPlanetary() else { return }
+            DispatchQueue.main.async {
+                self.planetaryTelemetry = tel
+                self.planetaryImage = nil
+                self.planetaryRecordSeconds = 0
+                self.planetaryFPS = 0
+                self.showToast("Planetary capture cleared")
+            }
+        }
+    }
+
+    // MARK: - Camera & Export Helpers
+
     func applyCameraControls() {
         cameraManager.autoExposure = autoExposure
         cameraManager.exposureSeconds = exposureSeconds
@@ -249,25 +455,39 @@ final class StarStackViewModel: ObservableObject {
     }
 
     func saveToPhotos() {
-        guard let img = stackedImage else {
-            showToast("No stacked image yet")
-            return
+        if imagingMode == .planetary {
+            guard let img = planetaryImage else {
+                showToast("Stack planetary frames first")
+                return
+            }
+            UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+            showToast("Saved \(planetaryTelemetry.stacked_frames)-frame planetary stack to Photos!")
+        } else {
+            guard let img = stackedImage else {
+                showToast("No stacked image yet")
+                return
+            }
+            UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+            showToast("Saved \(telemetry.accepted_frames)-frame stack to Photos!")
         }
-        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-        showToast("Saved \(telemetry.accepted_frames)-frame stack to Photos!")
     }
 
     func export16BitMasterPNG() {
-        guard telemetry.accepted_frames > 0 else {
+        let isPlan = (imagingMode == .planetary)
+        let count = isPlan ? planetaryTelemetry.stacked_frames : telemetry.accepted_frames
+        guard count > 0 else {
             showToast("Stack at least 1 frame first")
             return
         }
         showToast("Encoding 16-bit PNG master...")
-        let count = telemetry.accepted_frames
         let totalS = telemetry.total_exposure_s
         renderQueue.async { [weak self] in
-            guard let self, let png16 = self.bridge?.exportPNG16Data() else {
-                DispatchQueue.main.async { self?.showToast("16-bit export failed") }
+            guard let self else { return }
+            let png16 = isPlan
+                ? self.bridge?.exportPlanetaryPNG16Data()
+                : self.bridge?.exportPNG16Data()
+            guard let png16 else {
+                DispatchQueue.main.async { self.showToast("16-bit export failed") }
                 return
             }
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -275,7 +495,9 @@ final class StarStackViewModel: ObservableObject {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let df = DateFormatter()
             df.dateFormat = "yyyyMMdd_HHmmss"
-            let name = String(format: "StarStack_%@_%df_%.0fs_16bit.png", df.string(from: Date()), count, totalS)
+            let name = isPlan
+                ? String(format: "StarStack_Planetary_%@_%df_16bit.png", df.string(from: Date()), count)
+                : String(format: "StarStack_DSO_%@_%df_%.0fs_16bit.png", df.string(from: Date()), count, totalS)
             let url = dir.appendingPathComponent(name)
             do {
                 try png16.write(to: url, options: .atomic)
@@ -305,7 +527,20 @@ final class StarStackViewModel: ObservableObject {
         }
     }
 
-    /// Debounced live re-render when dragging any Stretch / Color / Denoise / Sharpen slider!
+    private func syncPlanetaryConfigToEngine() {
+        let cfg = planetaryConfig
+        renderQueue.async { [weak self] in
+            _ = self?.bridge?.setPlanetaryConfig(cfg)
+        }
+    }
+
+    private func syncPlanetaryParamsToEngine() {
+        let p = planetaryParams
+        renderQueue.async { [weak self] in
+            _ = self?.bridge?.setPlanetaryParams(p)
+        }
+    }
+
     private func scheduleRerender() {
         rerenderWorkItem?.cancel()
         let params = processParams
@@ -320,6 +555,22 @@ final class StarStackViewModel: ObservableObject {
         }
         rerenderWorkItem = item
         renderQueue.asyncAfter(deadline: .now() + 0.045, execute: item)
+    }
+
+    private func schedulePlanetaryRerender() {
+        planetaryRerenderWorkItem?.cancel()
+        let params = planetaryParams
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let bridge = self.bridge else { return }
+            _ = bridge.setPlanetaryParams(params)
+            if bridge.rerenderPlanetaryPreview(), let img = bridge.copyPlanetaryPreviewImage() {
+                DispatchQueue.main.async {
+                    self.planetaryImage = img
+                }
+            }
+        }
+        planetaryRerenderWorkItem = item
+        renderQueue.asyncAfter(deadline: .now() + 0.035, execute: item)
     }
 
     private func showToast(_ msg: String) {

@@ -4,32 +4,55 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Battle-tested full-color BGRA AVFoundation camera engine for iPhone digiscope live stacking:
+/// Battle-tested full-color BGRA + 12-bit ProRAW/Bayer RAW AVFoundation camera engine:
 /// - Native `.photo` preset (zero ISP -12785 crashes!)
 /// - Configure-once session + 150ms post-start exposure settling + 0.85s safe ceiling
+/// - Hardware OIS toggle (`.standard` sensor-shift stabilization for handheld/breezy recovery)
+/// - 12-bit Apple ProRAW / Bayer RAW still burst via `AVCapturePhotoOutput`
 /// - Manual Exposure, ISO, Focus (0.0..1.0), Digital Zoom (1x..3x), and Locked Daylight White Balance
-/// - Built-in 60 Hz CoreMotion rolling gyro RMS for lucky-imaging shake rejection
-final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+/// - Built-in 60 Hz CoreMotion rolling gyro RMS + gimbal-lock-free optical-axis roll tracking
+final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate {
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.starstack.camera.session")
     private let videoQueue = DispatchQueue(label: "com.starstack.camera.frames", qos: .userInitiated)
+    private let photoProcessQueue = DispatchQueue(label: "com.starstack.camera.rawphoto", qos: .userInitiated)
     private var activeDevice: AVCaptureDevice?
+    private var videoDataOutput: AVCaptureVideoDataOutput?
+    private var photoOutput: AVCapturePhotoOutput?
     private var configuredDeviceID: String?
     private var configuredHighSpeed: Bool = false
     private var sessionStartedAt: CFTimeInterval = 0
     private var highSpeedPlanetaryMode: Bool = false
+    private var isCapturingStillPhoto: Bool = false
+    private var pendingStillExp: Double = 0.85
+    private var pendingStillGyro: Double = 0.0
+    private var pendingStillRollDeg: Double = 0.0
 
-    // CoreMotion rolling gyro RMS (0.33s window) for lucky-imaging shake rejection
+    // CoreMotion rolling gyro RMS (0.33s window) + cumulative optical-axis roll (deg)
     private let motionManager = CMMotionManager()
     private let motionQueue = OperationQueue()
     private let gyroLock = NSLock()
     private var recentGyroDegS: [Double] = []
     private var _currentGyroRmsDegS: Double = 0.0
+    private var _cumulativeRollDeg: Double = 0.0
+    private var _lastMotionTimestamp: TimeInterval = 0.0
 
     var currentGyroRmsDegPerSec: Double {
         gyroLock.lock()
         defer { gyroLock.unlock() }
         return _currentGyroRmsDegS
+    }
+
+    var currentCumulativeRollDeg: Double {
+        gyroLock.lock()
+        defer { gyroLock.unlock() }
+        return _cumulativeRollDeg
+    }
+
+    func resetRollReference() {
+        gyroLock.lock()
+        _cumulativeRollDeg = 0.0
+        gyroLock.unlock()
     }
 
     @Published var isAuthorized = false
@@ -49,10 +72,16 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     @Published var videoZoomFactor: CGFloat = 1.0
     @Published var maxZoomFactor: CGFloat = 3.0
     @Published var lockWhiteBalance: Bool = true
+    @Published var enableOIS: Bool = true
+    @Published var supportsProRAW: Bool = false
+    @Published var supportsBayerRAW: Bool = false
     @Published var liveActualExposureSeconds: Double = 0.0
 
-    /// Called on `videoQueue` for every full-color BGRA frame (`pixelBuffer`, `actualExpSec`, `gyroRmsDegS`).
-    var onColorFrame: ((CVPixelBuffer, Double, Double) -> Void)?
+    /// Called on `videoQueue` for every full-color BGRA frame (`pixelBuffer`, `actualExpSec`, `gyroRmsDegS`, `rollDeg`).
+    var onColorFrame: ((CVPixelBuffer, Double, Double, Double) -> Void)?
+
+    /// Called on `photoProcessQueue` when a 12-bit RAW / ProRAW still photo finishes (`fileData`, `expSec`, `gyroRms`, `rollDeg`, `errorMsg`).
+    var onRawStillPhoto: ((Data?, Double, Double, Double, String?) -> Void)?
 
     override init() {
         super.init()
@@ -69,7 +98,16 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             guard let self, let m = motion else { return }
             let r = m.rotationRate
             let degS = sqrt(r.x * r.x + r.y * r.y + r.z * r.z) * (180.0 / Double.pi)
+            let ts = m.timestamp
             self.gyroLock.lock()
+            if self._lastMotionTimestamp > 0 {
+                let dt = ts - self._lastMotionTimestamp
+                if dt > 0.0 && dt < 0.12 {
+                    // Gimbal-lock-free roll integration around camera optical axis (Z)
+                    self._cumulativeRollDeg += r.z * dt * (180.0 / Double.pi)
+                }
+            }
+            self._lastMotionTimestamp = ts
             self.recentGyroDegS.append(degS)
             if self.recentGyroDegS.count > 20 {
                 self.recentGyroDegS.removeFirst(self.recentGyroDegS.count - 20)
@@ -175,8 +213,12 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         let focusPos = focusPosition
         let zoom = videoZoomFactor
         let lockWB = lockWhiteBalance
+        let ois = enableOIS
 
         sessionQueue.async {
+            if let conn = self.videoDataOutput?.connection(with: .video), conn.isVideoStabilizationSupported {
+                conn.preferredVideoStabilizationMode = (!self.highSpeedPlanetaryMode && ois) ? .standard : .off
+            }
             guard let device = self.activeDevice else { return }
             do {
                 try device.lockForConfiguration()
@@ -303,8 +345,40 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                             conn.videoOrientation = .portrait
                         }
                         if conn.isVideoStabilizationSupported {
-                            conn.preferredVideoStabilizationMode = .off
+                            conn.preferredVideoStabilizationMode = (!highSpeed && self.enableOIS) ? .standard : .off
                         }
+                    }
+                    self.videoDataOutput = videoOut
+
+                    // Deep Sky mode: attach AVCapturePhotoOutput for 12-bit Apple ProRAW / Bayer RAW bursts!
+                    self.photoOutput = nil
+                    var proRawSupported = false
+                    var bayerRawSupported = false
+                    if !highSpeed {
+                        let pOut = AVCapturePhotoOutput()
+                        if self.session.canAddOutput(pOut) {
+                            self.session.addOutput(pOut)
+                            pOut.maxPhotoQualityPrioritization = .quality
+                            if pOut.isAppleProRAWSupported {
+                                pOut.isAppleProRAWEnabled = true
+                                proRawSupported = true
+                            }
+                            bayerRawSupported = !pOut.availableRawPhotoPixelFormatTypes.isEmpty
+                            if let pConn = pOut.connection(with: .video) {
+                                if #available(iOS 17.0, *) {
+                                    if pConn.isVideoRotationAngleSupported(90) {
+                                        pConn.videoRotationAngle = 90
+                                    }
+                                } else if pConn.isVideoOrientationSupported {
+                                    pConn.videoOrientation = .portrait
+                                }
+                            }
+                            self.photoOutput = pOut
+                        }
+                    }
+                    DispatchQueue.main.async {
+                        self.supportsProRAW = proRawSupported
+                        self.supportsBayerRAW = bayerRawSupported
                     }
 
                     // In Planetary mode, enable native 60 fps if supported by the current format
@@ -393,7 +467,87 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         }
 
         let gyro = currentGyroRmsDegPerSec
-        onColorFrame?(pb, actualExp, gyro)
+        let roll = currentCumulativeRollDeg
+        onColorFrame?(pb, actualExp, gyro, roll)
+    }
+
+    /// Trigger a single 12-bit Apple ProRAW (or Bayer RAW / `.quality` fallback) still capture
+    /// with hardware OIS active. Delivers raw DNG/image bytes via `onRawStillPhoto`.
+    func captureRawStillFrame() {
+        sessionQueue.async {
+            guard !self.highSpeedPlanetaryMode,
+                  self.session.isRunning,
+                  let pOut = self.photoOutput,
+                  !self.isCapturingStillPhoto else {
+                return
+            }
+
+            let rawTypes = pOut.availableRawPhotoPixelFormatTypes
+            let settings: AVCapturePhotoSettings
+            var usingProRAW = false
+
+            if pOut.isAppleProRAWEnabled,
+               let proRawFmt = rawTypes.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: proRawFmt)
+                usingProRAW = true
+            } else if let bayerFmt = rawTypes.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: bayerFmt)
+            } else {
+                settings = AVCapturePhotoSettings()
+            }
+
+            if pOut.supportedFlashModes.contains(.off) {
+                settings.flashMode = .off
+            }
+            // Note: Bayer RAW requires <= .balanced prioritization; Apple ProRAW & processed stills allow .quality
+            if usingProRAW || rawTypes.isEmpty {
+                settings.photoQualityPrioritization = self.minQualityPrioritization(.quality, pOut.maxPhotoQualityPrioritization)
+            } else {
+                settings.photoQualityPrioritization = self.minQualityPrioritization(.balanced, pOut.maxPhotoQualityPrioritization)
+            }
+
+            let actualExp: Double = {
+                if let dev = self.activeDevice {
+                    let s = CMTimeGetSeconds(dev.exposureDuration)
+                    if s.isFinite && s > 0.001 { return min(2.0, s) }
+                }
+                return max(0.01, self.exposureSeconds)
+            }()
+
+            self.isCapturingStillPhoto = true
+            self.pendingStillExp = actualExp
+            self.pendingStillGyro = self.currentGyroRmsDegPerSec
+            self.pendingStillRollDeg = self.currentCumulativeRollDeg
+
+            pOut.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    private func minQualityPrioritization(
+        _ a: AVCapturePhotoOutput.QualityPrioritization,
+        _ b: AVCapturePhotoOutput.QualityPrioritization
+    ) -> AVCapturePhotoOutput.QualityPrioritization {
+        a.rawValue <= b.rawValue ? a : b
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        let exp = pendingStillExp
+        let gyro = pendingStillGyro
+        let roll = pendingStillRollDeg
+        let data = photo.fileDataRepresentation()
+        let errMsg = error?.localizedDescription
+
+        sessionQueue.async {
+            self.isCapturingStillPhoto = false
+        }
+
+        photoProcessQueue.async { [weak self] in
+            self?.onRawStillPhoto?(data, exp, gyro, roll, errMsg)
+        }
     }
 }
 

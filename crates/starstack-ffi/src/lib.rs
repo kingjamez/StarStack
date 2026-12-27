@@ -192,6 +192,31 @@ pub unsafe extern "C" fn starstack_push_light_bgra(
     exposure_s: f64,
     gyro_rate_deg_s: f64,
 ) -> *mut c_char {
+    starstack_push_light_bgra_imu(
+        engine,
+        bgra_ptr,
+        width,
+        height,
+        bytes_per_row,
+        exposure_s,
+        gyro_rate_deg_s,
+        false,
+        0.0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_push_light_bgra_imu(
+    engine: *mut StarStackEngine,
+    bgra_ptr: *const u8,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    exposure_s: f64,
+    gyro_rate_deg_s: f64,
+    has_imu_hint: bool,
+    imu_rot_hint_deg: f64,
+) -> *mut c_char {
     if engine.is_null() || bgra_ptr.is_null() || width == 0 || height == 0 {
         return std::ptr::null_mut();
     }
@@ -202,9 +227,66 @@ pub unsafe extern "C" fn starstack_push_light_bgra(
     let Ok(mut guard) = (*engine).inner.lock() else {
         return std::ptr::null_mut();
     };
-    let tel = guard
-        .stacker
-        .push_light_bgra(slice, width, height, bytes_per_row, exposure_s, gyro_rate_deg_s);
+    let hint = if has_imu_hint && imu_rot_hint_deg.is_finite() {
+        Some(imu_rot_hint_deg)
+    } else {
+        None
+    };
+    let tel = guard.stacker.push_light_bgra_with_imu(
+        slice,
+        width,
+        height,
+        bytes_per_row,
+        exposure_s,
+        gyro_rate_deg_s,
+        hint,
+    );
+    if tel.last_accepted {
+        if let Some(jpg) = guard.stacker.render_preview_jpeg(92) {
+            guard.last_preview_jpeg = jpg;
+        }
+    }
+    to_c_json(&tel)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn starstack_push_light_rgba16(
+    engine: *mut StarStackEngine,
+    rgba16_ptr: *const u16,
+    width: u32,
+    height: u32,
+    row_u16_stride: u32,
+    exposure_s: f64,
+    gyro_rate_deg_s: f64,
+    has_imu_hint: bool,
+    imu_rot_hint_deg: f64,
+    is_imported: bool,
+) -> *mut c_char {
+    if engine.is_null() || rgba16_ptr.is_null() || width == 0 || height == 0 {
+        return std::ptr::null_mut();
+    }
+    let stride = (row_u16_stride as usize).max((width as usize) * 4);
+    let len = stride * (height as usize);
+    let slice = std::slice::from_raw_parts(rgba16_ptr, len);
+
+    let Ok(mut guard) = (*engine).inner.lock() else {
+        return std::ptr::null_mut();
+    };
+    let hint = if has_imu_hint && imu_rot_hint_deg.is_finite() {
+        Some(imu_rot_hint_deg)
+    } else {
+        None
+    };
+    let tel = guard.stacker.push_light_rgba16(
+        slice,
+        width,
+        height,
+        row_u16_stride,
+        exposure_s,
+        gyro_rate_deg_s,
+        hint,
+        is_imported,
+    );
     if tel.last_accepted {
         if let Some(jpg) = guard.stacker.render_preview_jpeg(92) {
             guard.last_preview_jpeg = jpg;

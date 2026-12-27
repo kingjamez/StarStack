@@ -28,6 +28,8 @@
 	<string>StarStack uses the rear camera to capture and live-stack deep-sky and planetary astrophotography frames through your telescope eyepiece.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>StarStack saves your stacked astrophotography images directly to your Photos library when you tap Save.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>StarStack lets you import and stack multiple Apple Night Mode and ProRAW astrophotography shots from your Photos library.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

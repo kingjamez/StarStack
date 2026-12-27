@@ -1,6 +1,7 @@
 import Combine
 import CoreVideo
 import Foundation
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -53,8 +54,19 @@ final class StarStackViewModel: ObservableObject {
     @Published var toastMessage: String? = nil
     @Published var exportedFileURL: URL? = nil
 
+    // Night-Mode-inspired Live Modes + Photos Multi-Image Importer
+    @Published var deepSkyCaptureMode: DeepSkyCaptureMode = .liveVideo
+    @Published var enableOIS: Bool = true
+    @Published var supportsProRAW: Bool = false
+    @Published var supportsBayerRAW: Bool = false
+    @Published var isImportingPhotos: Bool = false
+    @Published var importProgressText: String = ""
+
     @Published var stackConfig = StackConfigModel() {
-        didSet { syncConfigToEngine() }
+        didSet {
+            activeMaxWorkingDim = Int(stackConfig.max_working_dim)
+            syncConfigToEngine()
+        }
     }
     @Published var processParams = ProcessParamsModel() {
         didSet { scheduleRerender() }
@@ -93,6 +105,10 @@ final class StarStackViewModel: ObservableObject {
     private var isLoadingPrefs = true
 
     nonisolated(unsafe) private var activeImagingMode: ImagingMode = .deepSky
+    nonisolated(unsafe) private var activeDeepSkyCaptureMode: DeepSkyCaptureMode = .liveVideo
+    nonisolated(unsafe) private var activeMaxWorkingDim: Int = 1280
+    nonisolated(unsafe) private var isWaitingForRawStill: Bool = false
+    nonisolated(unsafe) private var rawStillSentAt: CFTimeInterval = 0
     nonisolated(unsafe) private var activeRunState: CaptureRunState = .framing
     nonisolated(unsafe) private var activePlanetaryRec: Bool = false
     nonisolated(unsafe) private var activeGuiderEnabled: Bool = false
@@ -192,8 +208,47 @@ final class StarStackViewModel: ObservableObject {
         cameraManager.$minISO.assign(to: &$minISO)
         cameraManager.$maxISO.assign(to: &$maxISO)
         cameraManager.$maxZoomFactor.assign(to: &$maxZoomFactor)
+        cameraManager.$supportsProRAW.assign(to: &$supportsProRAW)
+        cameraManager.$supportsBayerRAW.assign(to: &$supportsBayerRAW)
 
-        cameraManager.onColorFrame = { [weak self] pb, actualExp, gyro in
+        cameraManager.onRawStillPhoto = { [weak self] data, exp, gyro, roll, errMsg in
+            guard let self, let bridge = self.bridge else { return }
+            defer { self.isWaitingForRawStill = false }
+            guard let data else {
+                if let errMsg {
+                    DispatchQueue.main.async { self.showToast("RAW capture error: \(errMsg)") }
+                }
+                return
+            }
+            guard self.activeRunState == .stacking, self.activeImagingMode == .deepSky else { return }
+            let maxDim = self.activeMaxWorkingDim
+            guard let decoded = StarStackBridge.decodeImageDataToRGBA16(data, maxDim: maxDim) else {
+                DispatchQueue.main.async { self.showToast("Failed to decode 12-bit RAW frame") }
+                return
+            }
+            let useExp = decoded.exifExposureSeconds ?? exp
+            if let tel = bridge.pushLightRGBA16(
+                decoded,
+                exposureSeconds: useExp,
+                gyroRateDegPerSec: gyro,
+                imuRotHintDeg: roll,
+                isImported: false
+            ) {
+                if tel.accepted_frames == 1 && tel.last_accepted {
+                    self.cameraManager.resetRollReference()
+                }
+                let img = tel.last_accepted ? bridge.copyPreviewImage() : nil
+                DispatchQueue.main.async {
+                    self.liveGyroRms = gyro
+                    self.telemetry = tel
+                    if let img {
+                        self.stackedImage = img
+                    }
+                }
+            }
+        }
+
+        cameraManager.onColorFrame = { [weak self] pb, actualExp, gyro, roll in
             guard let self, let bridge = self.bridge else { return }
             let now = CACurrentMediaTime()
 
@@ -288,11 +343,32 @@ final class StarStackViewModel: ObservableObject {
                 }
 
             case .stacking:
-                let minInterval = actualExp >= 0.35 ? actualExp * 0.75 : 0.30
+                // 12-bit Apple ProRAW / Bayer RAW still burst mode
+                if self.activeDeepSkyCaptureMode == .rawStill12Bit {
+                    let timedOut = (now - self.rawStillSentAt) > 6.5
+                    guard !self.isWaitingForRawStill || timedOut else { return }
+                    guard (now - self.lastFrameProcessTime) >= 0.35 else { return }
+                    self.lastFrameProcessTime = now
+                    self.isWaitingForRawStill = true
+                    self.rawStillSentAt = now
+                    self.cameraManager.captureRawStillFrame()
+                    return
+                }
+
+                // Live 8-bit video / Burst OIS mode with IMU roll hint
+                let minInterval = actualExp >= 0.35 ? actualExp * 0.75 : max(0.18, actualExp * 0.85)
                 guard !self.isBusyProcessingFrame, (now - self.lastFrameProcessTime) >= minInterval else { return }
                 self.lastFrameProcessTime = now
                 self.isBusyProcessingFrame = true
-                if let tel = bridge.pushLightBGRA(pb, exposureSeconds: actualExp, gyroRateDegPerSec: gyro) {
+                if let tel = bridge.pushLightBGRA(
+                    pb,
+                    exposureSeconds: actualExp,
+                    gyroRateDegPerSec: gyro,
+                    imuRotHintDeg: roll
+                ) {
+                    if tel.accepted_frames == 1 && tel.last_accepted {
+                        self.cameraManager.resetRollReference()
+                    }
                     let img = tel.last_accepted ? bridge.copyPreviewImage() : nil
                     self.isBusyProcessingFrame = false
                     DispatchQueue.main.async {
@@ -355,15 +431,143 @@ final class StarStackViewModel: ObservableObject {
     func toggleStacking() {
         switch runState {
         case .stacking:
+            isWaitingForRawStill = false
             setRunState(.framing)
         default:
             showRawLivePreview = false
+            if telemetry.accepted_frames == 0 {
+                cameraManager.resetRollReference()
+            }
             setRunState(.stacking)
         }
     }
 
-    func resetStack() {
+    func selectDeepSkyCaptureMode(_ mode: DeepSkyCaptureMode) {
+        deepSkyCaptureMode = mode
+        activeDeepSkyCaptureMode = mode
+        isWaitingForRawStill = false
+
+        switch mode {
+        case .liveVideo:
+            exposureSeconds = min(maxExposureSeconds, 0.85)
+            stackConfig.max_gyro_rate_deg_s = 1.8
+            applyCameraControls()
+            showToast("Live 8-bit Video (up to 0.85s + IMU)")
+        case .handheldBurst:
+            // Apple Night Mode's short-subframe trick: 0.25s + OIS ON + IMU roll recovery
+            autoExposure = false
+            exposureSeconds = min(maxExposureSeconds, 0.25)
+            isoValue = min(maxISO, 3200)
+            enableOIS = true
+            stackConfig.max_gyro_rate_deg_s = 2.8
+            applyCameraControls()
+            showToast("Burst OIS (0.25s + Sensor-Shift OIS + IMU)")
+        case .rawStill12Bit:
+            autoExposure = false
+            exposureSeconds = min(maxExposureSeconds, 0.85)
+            enableOIS = true
+            stackConfig.max_gyro_rate_deg_s = 2.2
+            applyCameraControls()
+            let label = supportsProRAW ? "12-bit Apple ProRAW Still Burst" : (supportsBayerRAW ? "12-bit Bayer RAW Still Burst" : "High-Quality Still Burst")
+            showToast(label)
+        }
+    }
+
+    /// Import & stack multiple native Apple Night Mode (HEIC/JPEG) or 12-bit Apple ProRAW (DNG)
+    /// photos straight from the user's Photos library!
+    func importAndStackPhotos(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty, !isImportingPhotos else { return }
+        if imagingMode != .deepSky {
+            switchImagingMode(.deepSky)
+        }
         setRunState(.framing)
+        showRawLivePreview = false
+        isImportingPhotos = true
+        importProgressText = "Preparing \(items.count) photos..."
+
+        let maxDim = activeMaxWorkingDim
+        Task { @MainActor [weak self] in
+            guard let self, let bridge = self.bridge else { return }
+
+            // Start fresh stack for the imported Night Mode / ProRAW set
+            let resetTel: StackTelemetryModel? = await withCheckedContinuation { cont in
+                self.renderQueue.async {
+                    cont.resume(returning: bridge.resetStack())
+                }
+            }
+            if let resetTel { self.telemetry = resetTel }
+            self.stackedImage = nil
+
+            var sawLinearRaw = false
+            var latestTel: StackTelemetryModel? = nil
+
+            for (idx, item) in items.enumerated() {
+                self.importProgressText = "Stacking photo \(idx + 1)/\(items.count)..."
+                guard let data = try? await item.loadTransferable(type: Data.self) else {
+                    continue
+                }
+
+                let result: (StackTelemetryModel?, UIImage?, Bool) = await withCheckedContinuation { cont in
+                    self.renderQueue.async {
+                        guard let decoded = StarStackBridge.decodeImageDataToRGBA16(data, maxDim: maxDim) else {
+                            cont.resume(returning: (nil, nil, false))
+                            return
+                        }
+                        let exp = decoded.exifExposureSeconds ?? 3.0
+                        let tel = bridge.pushLightRGBA16(
+                            decoded,
+                            exposureSeconds: exp,
+                            gyroRateDegPerSec: 0.0,
+                            imuRotHintDeg: nil,
+                            isImported: true
+                        )
+                        let img = (tel?.last_accepted == true) ? bridge.copyPreviewImage() : nil
+                        cont.resume(returning: (tel, img, decoded.isRawDNG))
+                    }
+                }
+
+                if result.2 { sawLinearRaw = true }
+                if let tel = result.0 {
+                    latestTel = tel
+                    self.telemetry = tel
+                }
+                if let img = result.1 {
+                    self.stackedImage = img
+                }
+            }
+
+            // Gently tune stretch: Apple Night Mode HEICs are already tone-mapped, while RAW DNGs benefit from auto-stretch
+            if let finalTel = latestTel, finalTel.accepted_frames > 0 {
+                if sawLinearRaw {
+                    self.autoStretch()
+                } else {
+                    var gentle = self.processParams
+                    gentle.asinh_stretch = 0.20
+                    gentle.gradient_removal = 0.35
+                    gentle.black_point = 0.005
+                    gentle.midtones = 0.48
+                    gentle.contrast = 1.05
+                    gentle.saturation = 1.15
+                    gentle.denoise = 0.15
+                    self.processParams = gentle
+                }
+                let expStr = finalTel.total_exposure_s >= 60.0
+                    ? String(format: "%dm %02ds", Int(finalTel.total_exposure_s) / 60, Int(finalTel.total_exposure_s) % 60)
+                    : String(format: "%.1fs", finalTel.total_exposure_s)
+                self.showToast("Stacked \(finalTel.accepted_frames)/\(items.count) Photos (\(expStr))!")
+            } else {
+                self.showToast("Could not align selected photos")
+            }
+
+            self.isImportingPhotos = false
+            self.importProgressText = ""
+        }
+    }
+
+    func resetStack() {
+        isWaitingForRawStill = false
+        setRunState(.framing)
+        cameraManager.resetRollReference()
         renderQueue.async { [weak self] in
             guard let self, let tel = self.bridge?.resetStack() else { return }
             DispatchQueue.main.async {
@@ -634,6 +838,7 @@ final class StarStackViewModel: ObservableObject {
         cameraManager.focusPosition = focusPosition
         cameraManager.videoZoomFactor = videoZoomFactor
         cameraManager.lockWhiteBalance = lockWhiteBalance
+        cameraManager.enableOIS = enableOIS
         cameraManager.applyCameraControls()
     }
 

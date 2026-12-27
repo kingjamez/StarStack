@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 struct ContentView: View {
@@ -10,6 +11,7 @@ struct ContentView: View {
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
     @State private var showResetConfirm: Bool = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
     private var bg: Color { .black }
     private var panel: Color { vm.redNightChrome ? Color(red: 0.10, green: 0.02, blue: 0.02) : Color(white: 0.10) }
@@ -37,6 +39,25 @@ struct ContentView: View {
                 bottomDrawer
             }
 
+            if vm.isImportingPhotos {
+                VStack {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(good)
+                        Text(vm.importProgressText)
+                            .font(.caption.monospaced().bold())
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.86))
+                    .overlay(Capsule().stroke(good, lineWidth: 1.2))
+                    .clipShape(Capsule())
+                    .padding(.top, 92)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
             if let toast = vm.toastMessage {
                 VStack {
                     Spacer()
@@ -56,6 +77,12 @@ struct ContentView: View {
         }
         .foregroundColor(fg)
         .tint(accent)
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            let picked = newItems
+            selectedPhotoItems = []
+            vm.importAndStackPhotos(picked)
+        }
         .confirmationDialog(
             vm.imagingMode == .planetary ? "Clear planetary burst & stack?" : "Clear current deep-sky stack?",
             isPresented: $showResetConfirm,
@@ -489,10 +516,10 @@ struct ContentView: View {
                         HStack(spacing: 7) {
                             Image(systemName: vm.runState == .stacking ? "pause.fill" : "sparkles")
                                 .font(.subheadline.bold())
-                            Text(vm.runState == .stacking ? "PAUSE STACK" : "START STACK")
+                            Text(vm.runState == .stacking ? "PAUSE" : "START STACK")
                                 .font(.subheadline.bold())
                         }
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         .background((vm.runState == .stacking ? good : accent).opacity(0.22))
                         .foregroundColor(vm.runState == .stacking ? good : fg)
@@ -500,6 +527,31 @@ struct ContentView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .disabled(vm.isImportingPhotos)
+
+                    let showPhotosLabel = vm.telemetry.accepted_frames == 0
+                    PhotosPicker(
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: 60,
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo.stack")
+                                .font(.caption.bold())
+                            if showPhotosLabel {
+                                Text("Photos")
+                                    .font(.caption.bold())
+                            }
+                        }
+                        .padding(.horizontal, showPhotosLabel ? 11 : 9)
+                        .padding(.vertical, 9)
+                        .background(panel)
+                        .overlay(Capsule().stroke(border, lineWidth: 1))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isImportingPhotos)
 
                     if vm.telemetry.accepted_frames > 0 {
                         Button {
@@ -962,6 +1014,60 @@ struct ContentView: View {
     // MARK: - Deep Sky Tab 1: Capture & Focus
     private var captureTabContent: some View {
         VStack(spacing: 10) {
+            // Capture Pipeline Mode: Live 8-bit | Burst OIS (0.25s) | 12-bit ProRAW/RAW
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("Capture Mode")
+                        .font(.caption.bold())
+                    Spacer()
+                    Text(captureModeBadge)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(good)
+                }
+                Picker("Capture Mode", selection: Binding(
+                    get: { vm.deepSkyCaptureMode },
+                    set: { vm.selectDeepSkyCaptureMode($0) }
+                )) {
+                    ForEach(DeepSkyCaptureMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            // Stack Real Apple Night Mode / ProRAW Shots from Photos Library
+            PhotosPicker(
+                selection: $selectedPhotoItems,
+                maxSelectionCount: 60,
+                matching: .images,
+                photoLibrary: .shared()
+            ) {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.stack.fill")
+                        .font(.caption.bold())
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Stack Apple Night Mode / ProRAW from Photos")
+                            .font(.caption.bold())
+                        Text("Import 2–60 native Camera.app 10s–30s shots to align & stack")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(fgDim)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundColor(fgDim)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(accent.opacity(0.14))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(accent.opacity(0.65), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.isImportingPhotos)
+
+            Divider().background(border)
+
             VStack(spacing: 4) {
                 HStack {
                     Toggle("Manual Focus", isOn: $vm.manualFocus)
@@ -1030,12 +1136,29 @@ struct ContentView: View {
                 onCommit: { vm.applyCameraControls() }
             )
 
+            Toggle("Hardware OIS Stabilization (Anti-Shake)", isOn: $vm.enableOIS)
+                .font(.caption.bold())
+                .onChange(of: vm.enableOIS) { _, _ in vm.applyCameraControls() }
+
             Toggle("Lucky-Imaging Blur/Shake Rejection", isOn: $vm.stackConfig.lucky_imaging_enabled)
                 .font(.caption.bold())
 
             Toggle("Lock Neutral White Balance (5200K)", isOn: $vm.lockWhiteBalance)
                 .font(.caption.bold())
                 .onChange(of: vm.lockWhiteBalance) { _, _ in vm.applyCameraControls() }
+        }
+    }
+
+    private var captureModeBadge: String {
+        switch vm.deepSkyCaptureMode {
+        case .liveVideo:
+            return vm.enableOIS ? "8-bit · OIS + IMU" : "8-bit · IMU"
+        case .handheldBurst:
+            return "0.25s · OIS + IMU"
+        case .rawStill12Bit:
+            if vm.supportsProRAW { return "12-bit Apple ProRAW" }
+            if vm.supportsBayerRAW { return "12-bit Bayer RAW" }
+            return "HQ Still + OIS"
         }
     }
 

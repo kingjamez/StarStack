@@ -48,8 +48,8 @@ impl Default for StackConfig {
             max_fwhm_ratio: 1.55,
             sigma_clip_enabled: true,
             sigma_clip_threshold: 3.6,
-            max_shift_px: 220.0,
-            max_rotation_deg: 20.0,
+            max_shift_px: 340.0,
+            max_rotation_deg: 30.0,
         }
     }
 }
@@ -107,6 +107,7 @@ pub struct RgbLiveStacker {
     ref_analysis: Option<FrameAnalysis>,
     accepted_frames: usize,
     rejected_frames: usize,
+    consecutive_align_failures: usize,
     total_exposure_s: f64,
     fwhm_history: Vec<f64>,
     best_fwhm_px: Option<f64>,
@@ -139,6 +140,7 @@ impl RgbLiveStacker {
             ref_analysis: None,
             accepted_frames: 0,
             rejected_frames: 0,
+            consecutive_align_failures: 0,
             total_exposure_s: 0.0,
             fwhm_history: Vec::new(),
             best_fwhm_px: None,
@@ -183,6 +185,7 @@ impl RgbLiveStacker {
         self.ref_analysis = None;
         self.accepted_frames = 0;
         self.rejected_frames = 0;
+        self.consecutive_align_failures = 0;
         self.total_exposure_s = 0.0;
         self.fwhm_history.clear();
         self.best_fwhm_px = None;
@@ -311,7 +314,7 @@ impl RgbLiveStacker {
         (analysis.spots.len(), analysis.median_fwhm_px)
     }
 
-    /// Ingest a full-color BGRA light sub-frame into the 32-bit float RGB master stack.
+    /// Ingest a full-color 8-bit BGRA light sub-frame into the 32-bit float RGB master stack.
     pub fn push_light_bgra(
         &mut self,
         bgra: &[u8],
@@ -321,6 +324,28 @@ impl RgbLiveStacker {
         exposure_s: f64,
         gyro_rate_deg_s: f64,
     ) -> StackTelemetry {
+        self.push_light_bgra_with_imu(
+            bgra,
+            src_w,
+            src_h,
+            bytes_per_row,
+            exposure_s,
+            gyro_rate_deg_s,
+            None,
+        )
+    }
+
+    /// Ingest a full-color 8-bit BGRA light sub-frame with an optional IMU camera roll delta hint.
+    pub fn push_light_bgra_with_imu(
+        &mut self,
+        bgra: &[u8],
+        src_w: u32,
+        src_h: u32,
+        bytes_per_row: u32,
+        exposure_s: f64,
+        gyro_rate_deg_s: f64,
+        imu_rot_hint_deg: Option<f64>,
+    ) -> StackTelemetry {
         let (r, g, b, w, h) = decode_bgra_downsampled(
             bgra,
             src_w,
@@ -328,11 +353,60 @@ impl RgbLiveStacker {
             bytes_per_row,
             self.config.max_working_dim,
         );
-        self.push_light_rgb(r, g, b, w, h, exposure_s, gyro_rate_deg_s)
+        self.push_light_rgb_opts(r, g, b, w, h, exposure_s, gyro_rate_deg_s, imu_rot_hint_deg, false)
     }
 
-    /// Core 32-bit float RGB light-frame ingestion (calibrate -> lucky-gate -> align -> warp -> sigma-clip).
+    /// Ingest a high-bit-depth 16-bit RGBA (`u16` per channel, 0..65535) light frame from
+    /// 12-bit RAW / Apple ProRAW still capture OR imported Apple Night Mode Photos!
+    pub fn push_light_rgba16(
+        &mut self,
+        rgba16: &[u16],
+        src_w: u32,
+        src_h: u32,
+        row_u16_stride: u32,
+        exposure_s: f64,
+        gyro_rate_deg_s: f64,
+        imu_rot_hint_deg: Option<f64>,
+        is_imported: bool,
+    ) -> StackTelemetry {
+        let (r, g, b, w, h) = decode_rgba16_downsampled(
+            rgba16,
+            src_w,
+            src_h,
+            row_u16_stride,
+            self.config.max_working_dim,
+        );
+        self.push_light_rgb_opts(
+            r,
+            g,
+            b,
+            w,
+            h,
+            exposure_s,
+            gyro_rate_deg_s,
+            imu_rot_hint_deg,
+            is_imported,
+        )
+    }
+
+    /// Core 32-bit float RGB light-frame ingestion (convenience wrapper).
     pub fn push_light_rgb(
+        &mut self,
+        r: Vec<f32>,
+        g: Vec<f32>,
+        b: Vec<f32>,
+        w: u32,
+        h: u32,
+        exposure_s: f64,
+        gyro_rate_deg_s: f64,
+    ) -> StackTelemetry {
+        self.push_light_rgb_opts(r, g, b, w, h, exposure_s, gyro_rate_deg_s, None, false)
+    }
+
+    /// Core 32-bit float RGB light-frame ingestion with IMU roll hint, smart reference
+    /// auto-upgrade, and Photos/Night Mode import support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_light_rgb_opts(
         &mut self,
         mut r: Vec<f32>,
         mut g: Vec<f32>,
@@ -341,52 +415,66 @@ impl RgbLiveStacker {
         h: u32,
         exposure_s: f64,
         gyro_rate_deg_s: f64,
+        imu_rot_hint_deg: Option<f64>,
+        is_imported: bool,
     ) -> StackTelemetry {
         let npix = (w as usize) * (h as usize);
-        let exp = exposure_s.clamp(0.005, 30.0);
+        let exp = exposure_s.clamp(0.001, 120.0);
 
-        // 1. Lucky-imaging gyro gate (reject wind-shaken / slewed sub-frames)
-        if self.config.lucky_imaging_enabled
-            && self.accepted_frames > 0
-            && gyro_rate_deg_s > self.config.max_gyro_rate_deg_s
-        {
-            self.rejected_frames += 1;
-            self.last_telemetry.rejected_frames = self.rejected_frames;
-            self.last_telemetry.last_accepted = false;
-            self.last_telemetry.last_status = format!(
-                "Skipped shake ({:.1}°/s > {:.1}°/s)",
-                gyro_rate_deg_s, self.config.max_gyro_rate_deg_s
-            );
-            return self.last_telemetry.clone();
+        // 1. Lucky-imaging gyro gate (reject wind-shaken / slewed sub-frames, AND wait for
+        //    stillness before locking Frame #1 so a shaky start never anchors the stack!)
+        if !is_imported && self.config.lucky_imaging_enabled {
+            if self.accepted_frames == 0 && gyro_rate_deg_s > self.config.max_gyro_rate_deg_s * 1.25 {
+                self.last_telemetry.last_accepted = false;
+                self.last_telemetry.last_status = format!(
+                    "Hold still for ref ({:.1}°/s)...",
+                    gyro_rate_deg_s
+                );
+                return self.last_telemetry.clone();
+            }
+            if self.accepted_frames > 0 && gyro_rate_deg_s > self.config.max_gyro_rate_deg_s {
+                self.rejected_frames += 1;
+                self.last_telemetry.rejected_frames = self.rejected_frames;
+                self.last_telemetry.last_accepted = false;
+                self.last_telemetry.last_status = format!(
+                    "Skipped shake ({:.1}°/s > {:.1}°/s)",
+                    gyro_rate_deg_s, self.config.max_gyro_rate_deg_s
+                );
+                return self.last_telemetry.clone();
+            }
         }
 
-        // 2. Apply Master Dark subtraction if captured at matching resolution
-        if let Some(ref dark) = self.master_dark {
-            if dark.width == w && dark.height == h && dark.count > 0 {
-                let inv_c = 1.0 / (dark.count as f32);
-                for i in 0..npix {
-                    r[i] = (r[i] - dark.r[i] * inv_c).max(0.0);
-                    g[i] = (g[i] - dark.g[i] * inv_c).max(0.0);
-                    b[i] = (b[i] - dark.b[i] * inv_c).max(0.0);
+        // 2. Apply Master Dark subtraction if captured at matching resolution (skip for already-processed imports)
+        if !is_imported {
+            if let Some(ref dark) = self.master_dark {
+                if dark.width == w && dark.height == h && dark.count > 0 {
+                    let inv_c = 1.0 / (dark.count as f32);
+                    for i in 0..npix {
+                        r[i] = (r[i] - dark.r[i] * inv_c).max(0.0);
+                        g[i] = (g[i] - dark.g[i] * inv_c).max(0.0);
+                        b[i] = (b[i] - dark.b[i] * inv_c).max(0.0);
+                    }
                 }
             }
         }
 
         // 3. Apply Master Flat division if captured at matching resolution (flattens eyepiece vignetting!)
-        if let Some(ref flat) = self.master_flat {
-            if flat.width == w && flat.height == h && flat.count > 0 {
-                let inv_c = 1.0 / (flat.count as f32);
-                let center_idx = ((h as usize) / 2) * (w as usize) + ((w as usize) / 2);
-                let ref_r = (flat.r[center_idx] * inv_c).max(0.05);
-                let ref_g = (flat.g[center_idx] * inv_c).max(0.05);
-                let ref_b = (flat.b[center_idx] * inv_c).max(0.05);
-                for i in 0..npix {
-                    let fr = (flat.r[i] * inv_c / ref_r).clamp(0.25, 2.0);
-                    let fg = (flat.g[i] * inv_c / ref_g).clamp(0.25, 2.0);
-                    let fb = (flat.b[i] * inv_c / ref_b).clamp(0.25, 2.0);
-                    r[i] = (r[i] / fr).min(1.5);
-                    g[i] = (g[i] / fg).min(1.5);
-                    b[i] = (b[i] / fb).min(1.5);
+        if !is_imported {
+            if let Some(ref flat) = self.master_flat {
+                if flat.width == w && flat.height == h && flat.count > 0 {
+                    let inv_c = 1.0 / (flat.count as f32);
+                    let center_idx = ((h as usize) / 2) * (w as usize) + ((w as usize) / 2);
+                    let ref_r = (flat.r[center_idx] * inv_c).max(0.05);
+                    let ref_g = (flat.g[center_idx] * inv_c).max(0.05);
+                    let ref_b = (flat.b[center_idx] * inv_c).max(0.05);
+                    for i in 0..npix {
+                        let fr = (flat.r[i] * inv_c / ref_r).clamp(0.25, 2.0);
+                        let fg = (flat.g[i] * inv_c / ref_g).clamp(0.25, 2.0);
+                        let fb = (flat.b[i] * inv_c / ref_b).clamp(0.25, 2.0);
+                        r[i] = (r[i] / fr).min(1.5);
+                        g[i] = (g[i] / fg).min(1.5);
+                        b[i] = (b[i] / fb).min(1.5);
+                    }
                 }
             }
         }
@@ -395,11 +483,11 @@ impl RgbLiveStacker {
         let luma: Vec<f32> = (0..npix)
             .map(|i| 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i])
             .collect();
-        let cur_analysis = analyze_luminance(&luma, w, h, self.params.vignette_radius, 40);
+        let cur_analysis = analyze_luminance(&luma, w, h, self.params.vignette_radius, 48);
         let cur_fwhm = cur_analysis.median_fwhm_px;
 
         // 5. Lucky-imaging optical FWHM blur gate (once >= 3 frames establish baseline sharpness)
-        if self.config.lucky_imaging_enabled && self.fwhm_history.len() >= 3 {
+        if !is_imported && self.config.lucky_imaging_enabled && self.fwhm_history.len() >= 3 {
             if let (Some(fwhm), Some(med_fwhm)) = (cur_fwhm, self.median_fwhm()) {
                 if fwhm > med_fwhm * self.config.max_fwhm_ratio {
                     self.rejected_frames += 1;
@@ -418,76 +506,92 @@ impl RgbLiveStacker {
 
         // 6. Initialize reference frame if stack is empty (or working resolution changed)
         if self.accepted_frames == 0 || self.width != w || self.height != h {
-            self.width = w;
-            self.height = h;
-            self.sum_r = r;
-            self.sum_g = g;
-            self.sum_b = b;
-            self.weight = vec![1.0f32; npix];
-            self.welford_mean_l = luma;
-            self.welford_m2_l = vec![0.0f32; npix];
-            self.accepted_frames = 1;
-            self.rejected_frames = 0;
-            self.total_exposure_s = exp;
-            self.fwhm_history.clear();
-            if let Some(f) = cur_fwhm {
-                self.fwhm_history.push(f);
-                self.best_fwhm_px = Some(f);
-            }
-            let n_spots = cur_analysis.spots.len();
-            self.ref_analysis = Some(cur_analysis);
-
-            self.last_telemetry = StackTelemetry {
-                width: w,
-                height: h,
-                accepted_frames: 1,
-                rejected_frames: 0,
-                total_exposure_s: exp,
-                last_status: format!("Reference frame locked ({} stars)", n_spots),
-                last_accepted: true,
-                detected_stars: n_spots,
-                matched_stars: n_spots,
-                last_fwhm_px: cur_fwhm,
-                best_fwhm_px: self.best_fwhm_px,
-                median_fwhm_px: cur_fwhm,
-                last_shift_px: 0.0,
-                last_rotation_deg: 0.0,
-                alignment_residual_px: 0.0,
-                snr_gain: 1.0,
-                has_master_dark: self.master_dark.is_some(),
-                dark_frame_count: self.master_dark.as_ref().map(|d| d.count).unwrap_or(0),
-                has_master_flat: self.master_flat.is_some(),
-                flat_frame_count: self.master_flat.as_ref().map(|f| f.count).unwrap_or(0),
-                used_planetary_mode: false,
-            };
-            return self.last_telemetry.clone();
+            return self.set_reference_frame(
+                r,
+                g,
+                b,
+                luma,
+                w,
+                h,
+                exp,
+                cur_analysis,
+                format!("Reference frame locked ({}★)", 0),
+                true,
+            );
         }
 
-        // 7. Compute sub-pixel 2D rigid alignment (drift + Alt-Az field rotation!)
+        // 7. Compute sub-pixel 2D rigid alignment (drift + Alt-Az field rotation + IMU roll hint!)
+        let max_shift = if is_imported {
+            self.config.max_shift_px.max((w.max(h) as f64) * 0.45)
+        } else {
+            self.config.max_shift_px.max((w.max(h) as f64) * 0.30)
+        };
+        let max_rot = if is_imported {
+            self.config.max_rotation_deg.max(35.0)
+        } else {
+            self.config.max_rotation_deg
+        };
+
         let Some(ref ref_a) = self.ref_analysis else {
             return self.last_telemetry.clone();
         };
-        let Some(tf) = estimate_rigid_alignment(
+        let tf_opt = estimate_rigid_alignment(
             ref_a,
             &cur_analysis,
             w,
             h,
-            self.config.max_shift_px,
-            self.config.max_rotation_deg,
-        ) else {
+            max_shift,
+            max_rot,
+            if is_imported { None } else { imu_rot_hint_deg },
+        );
+
+        let Some(tf) = tf_opt else {
+            self.consecutive_align_failures += 1;
+
+            // Smart Reference Auto-Upgrade: if frame #1 locked while shaky/sparse, promote a
+            // cleaner steady frame instead of staying stuck failing to align forever!
+            let should_upgrade_ref = !is_imported && self.accepted_frames == 1 && {
+                let ref_stars = ref_a.spots.len();
+                let cur_stars = cur_analysis.spots.len();
+                let much_more_stars = cur_stars >= ref_stars + 4 || (ref_stars < 3 && cur_stars >= 3);
+                let much_sharper = match (cur_fwhm, ref_a.median_fwhm_px) {
+                    (Some(cf), Some(rf)) => cf < rf * 0.78 && cur_stars >= ref_stars.max(3),
+                    _ => false,
+                };
+                let stuck_on_bad_ref = self.consecutive_align_failures >= 3 && cur_stars >= 3;
+                much_more_stars || much_sharper || stuck_on_bad_ref
+            };
+
+            if should_upgrade_ref {
+                let n_stars = cur_analysis.spots.len();
+                return self.set_reference_frame(
+                    r,
+                    g,
+                    b,
+                    luma,
+                    w,
+                    h,
+                    exp,
+                    cur_analysis,
+                    format!("Upgraded ref frame ({n_stars}★)"),
+                    false,
+                );
+            }
+
             self.rejected_frames += 1;
             self.last_telemetry.rejected_frames = self.rejected_frames;
             self.last_telemetry.last_accepted = false;
             self.last_telemetry.detected_stars = cur_analysis.spots.len();
             self.last_telemetry.last_fwhm_px = cur_fwhm;
             self.last_telemetry.last_status = format!(
-                "Alignment failed ({} stars detected)",
+                "Alignment failed ({}★ detected)",
                 cur_analysis.spots.len()
             );
             return self.last_telemetry.clone();
         };
 
         // 8. Sub-pixel bilinear RGB warp into reference frame + Welford sigma-clipped accumulation!
+        self.consecutive_align_failures = 0;
         self.warp_and_accumulate(&r, &g, &b, &tf, cur_analysis.noise_sigma);
 
         self.accepted_frames += 1;
@@ -537,6 +641,79 @@ impl RgbLiveStacker {
             has_master_flat: self.master_flat.is_some(),
             flat_frame_count: self.master_flat.as_ref().map(|f| f.count).unwrap_or(0),
             used_planetary_mode: tf.used_planetary_fallback,
+        };
+        self.last_telemetry.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_reference_frame(
+        &mut self,
+        r: Vec<f32>,
+        g: Vec<f32>,
+        b: Vec<f32>,
+        luma: Vec<f32>,
+        w: u32,
+        h: u32,
+        exp: f64,
+        cur_analysis: FrameAnalysis,
+        status_override: String,
+        reset_rejected: bool,
+    ) -> StackTelemetry {
+        let npix = (w as usize) * (h as usize);
+        let cur_fwhm = cur_analysis.median_fwhm_px;
+        let n_spots = cur_analysis.spots.len();
+
+        self.width = w;
+        self.height = h;
+        self.sum_r = r;
+        self.sum_g = g;
+        self.sum_b = b;
+        self.weight = vec![1.0f32; npix];
+        self.welford_mean_l = luma;
+        self.welford_m2_l = vec![0.0f32; npix];
+        self.accepted_frames = 1;
+        if reset_rejected {
+            self.rejected_frames = 0;
+        }
+        self.consecutive_align_failures = 0;
+        self.total_exposure_s = exp;
+        self.fwhm_history.clear();
+        if let Some(f) = cur_fwhm {
+            self.fwhm_history.push(f);
+            self.best_fwhm_px = Some(f);
+        } else {
+            self.best_fwhm_px = None;
+        }
+        self.ref_analysis = Some(cur_analysis);
+
+        let status = if status_override.contains("(0★)") {
+            format!("Reference frame locked ({}★)", n_spots)
+        } else {
+            status_override
+        };
+
+        self.last_telemetry = StackTelemetry {
+            width: w,
+            height: h,
+            accepted_frames: 1,
+            rejected_frames: self.rejected_frames,
+            total_exposure_s: exp,
+            last_status: status,
+            last_accepted: true,
+            detected_stars: n_spots,
+            matched_stars: n_spots,
+            last_fwhm_px: cur_fwhm,
+            best_fwhm_px: self.best_fwhm_px,
+            median_fwhm_px: cur_fwhm,
+            last_shift_px: 0.0,
+            last_rotation_deg: 0.0,
+            alignment_residual_px: 0.0,
+            snr_gain: 1.0,
+            has_master_dark: self.master_dark.is_some(),
+            dark_frame_count: self.master_dark.as_ref().map(|d| d.count).unwrap_or(0),
+            has_master_flat: self.master_flat.is_some(),
+            flat_frame_count: self.master_flat.as_ref().map(|f| f.count).unwrap_or(0),
+            used_planetary_mode: false,
         };
         self.last_telemetry.clone()
     }
@@ -738,6 +915,71 @@ pub fn decode_bgra_downsampled(
     (r, g, b, dw, dh)
 }
 
+/// Box-averaged downsampling from 16-bit RGBA (`u16` per channel, 0..65535) into float RGB planes.
+/// Preserves full 12-bit/16-bit dynamic range from Apple ProRAW / Bayer RAW / Night Mode DNGs!
+pub fn decode_rgba16_downsampled(
+    rgba16: &[u16],
+    src_w: u32,
+    src_h: u32,
+    row_u16_stride: u32,
+    max_dim: u32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, u32, u32) {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let stride = (row_u16_stride as usize).max(sw * 4);
+    let max_side = src_w.max(src_h).max(1);
+    let scale = if max_side > max_dim {
+        (max_side as f64) / (max_dim as f64)
+    } else {
+        1.0
+    };
+    let dw = ((src_w as f64 / scale).round() as u32).max(1);
+    let dh = ((src_h as f64 / scale).round() as u32).max(1);
+    let dw_u = dw as usize;
+    let dh_u = dh as usize;
+
+    let mut r = vec![0.0f32; dw_u * dh_u];
+    let mut g = vec![0.0f32; dw_u * dh_u];
+    let mut b = vec![0.0f32; dw_u * dh_u];
+
+    let step = (scale.floor() as usize).max(1);
+    let inv65535 = 1.0f32 / 65535.0;
+
+    for dy in 0..dh_u {
+        let sy0 = ((dy as f64) * scale) as usize;
+        let sy1 = (sy0 + step).min(sh);
+        let out_row = dy * dw_u;
+        for dx in 0..dw_u {
+            let sx0 = ((dx as f64) * scale) as usize;
+            let sx1 = (sx0 + step).min(sw);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                let row_off = sy * stride;
+                for sx in sx0..sx1 {
+                    let off = row_off + sx * 4;
+                    if off + 2 < rgba16.len() {
+                        sr += rgba16[off] as u64;
+                        sg += rgba16[off + 1] as u64;
+                        sb += rgba16[off + 2] as u64;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                let norm = inv65535 / (cnt as f32);
+                r[out_row + dx] = sr as f32 * norm;
+                g[out_row + dx] = sg as f32 * norm;
+                b[out_row + dx] = sb as f32 * norm;
+            }
+        }
+    }
+
+    (r, g, b, dw, dh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +1154,71 @@ mod tests {
         }
         assert_eq!(stacker.telemetry().accepted_frames, 5);
         assert!(stacker.telemetry().used_planetary_mode);
+    }
+
+    #[test]
+    fn rgba16_ingestion_and_imported_night_mode_stack() {
+        let w = 400u32;
+        let h = 320u32;
+        let mut stacker = RgbLiveStacker::default();
+        for i in 0..4 {
+            let (r, g, b) = make_synthetic_color_sky(w, h, i as f64 * 12.0, -(i as f64) * 8.0, i as f64 * 5.0, (i + 20) as u64, false);
+            let mut rgba16 = vec![0u16; (w * h * 4) as usize];
+            for idx in 0..(w * h) as usize {
+                rgba16[idx * 4] = (r[idx].clamp(0.0, 1.0) * 65535.0) as u16;
+                rgba16[idx * 4 + 1] = (g[idx].clamp(0.0, 1.0) * 65535.0) as u16;
+                rgba16[idx * 4 + 2] = (b[idx].clamp(0.0, 1.0) * 65535.0) as u16;
+                rgba16[idx * 4 + 3] = 65535;
+            }
+            // Simulate 30s Apple Night Mode imported shots
+            let tel = stacker.push_light_rgba16(&rgba16, w, h, w * 4, 30.0, 0.0, None, true);
+            assert!(tel.last_accepted, "Imported RGBA16 frame {i} rejected: {}", tel.last_status);
+        }
+        assert_eq!(stacker.telemetry().accepted_frames, 4);
+        assert!((stacker.telemetry().total_exposure_s - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn imu_rotation_hint_recovers_large_shake_rotation() {
+        let w = 400u32;
+        let h = 320u32;
+        let mut stacker = RgbLiveStacker::default();
+        stacker.config.max_rotation_deg = 15.0; // narrow optical window
+
+        let (r0, g0, b0) = make_synthetic_color_sky(w, h, 0.0, 0.0, 0.0, 1, false);
+        let t0 = stacker.push_light_rgb_opts(r0, g0, b0, w, h, 0.25, 0.1, Some(0.0), false);
+        assert!(t0.last_accepted);
+
+        // Rotate 28° (far beyond max_rotation_deg=15°), but IMU reports ~27° roll!
+        let (r1, g1, b1) = make_synthetic_color_sky(w, h, 14.0, -10.0, 28.0, 2, false);
+        let t1 = stacker.push_light_rgb_opts(r1, g1, b1, w, h, 0.25, 0.2, Some(27.0), false);
+        assert!(t1.last_accepted, "IMU-assisted recovery failed: {}", t1.last_status);
+        assert!((t1.last_rotation_deg - 28.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn auto_upgrades_shaky_first_reference_frame() {
+        let w = 400u32;
+        let h = 320u32;
+        let mut stacker = RgbLiveStacker::default();
+
+        // Frame #1: empty/shaky dark frame with 0 stars
+        let blank = vec![0.04f32; (w * h) as usize];
+        let t0 = stacker.push_light_rgb_opts(blank.clone(), blank.clone(), blank, w, h, 0.25, 0.2, Some(0.0), false);
+        assert_eq!(t0.accepted_frames, 1);
+        assert_eq!(t0.detected_stars, 0);
+
+        // Frame #2: crisp sky with 16 stars -> must auto-upgrade ref frame instead of failing!
+        let (r1, g1, b1) = make_synthetic_color_sky(w, h, 0.0, 0.0, 0.0, 10, false);
+        let t1 = stacker.push_light_rgb_opts(r1, g1, b1, w, h, 0.25, 0.1, Some(0.0), false);
+        assert!(t1.last_accepted);
+        assert!(t1.last_status.contains("Upgraded ref frame"), "Unexpected status: {}", t1.last_status);
+        assert!(t1.detected_stars >= 12);
+
+        // Frame #3: aligns cleanly to upgraded ref frame!
+        let (r2, g2, b2) = make_synthetic_color_sky(w, h, 5.0, -4.0, 1.5, 11, false);
+        let t2 = stacker.push_light_rgb_opts(r2, g2, b2, w, h, 0.25, 0.1, Some(1.5), false);
+        assert!(t2.last_accepted);
+        assert_eq!(t2.accepted_frames, 2);
     }
 }

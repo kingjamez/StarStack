@@ -13,8 +13,15 @@ struct StackConfigModel: Codable, Equatable {
     var max_fwhm_ratio: Double = 1.55
     var sigma_clip_enabled: Bool = true
     var sigma_clip_threshold: Float = 3.6
-    var max_shift_px: Double = 220.0
-    var max_rotation_deg: Double = 20.0
+    var max_shift_px: Double = 340.0
+    var max_rotation_deg: Double = 30.0
+}
+
+enum DeepSkyCaptureMode: String, CaseIterable, Identifiable {
+    case liveVideo = "Live 8-bit"
+    case handheldBurst = "Burst OIS"
+    case rawStill12Bit = "12-bit RAW"
+    var id: String { rawValue }
 }
 
 struct ProcessParamsModel: Codable, Equatable {

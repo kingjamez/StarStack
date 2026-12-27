@@ -1,7 +1,19 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import CoreVideo
 import Foundation
+import ImageIO
 import StarStackFFI
 import UIKit
+
+struct DecodedRGBA16Frame {
+    let data: Data
+    let width: UInt32
+    let height: UInt32
+    let rowU16Stride: UInt32
+    let exifExposureSeconds: Double?
+    let isRawDNG: Bool
+}
 
 /// Thread-safe Swift wrapper around the Rust 32-bit float RGB live astrophotography engine (`StarStackFFI`).
 final class StarStackBridge: @unchecked Sendable {
@@ -60,7 +72,8 @@ final class StarStackBridge: @unchecked Sendable {
     func pushLightBGRA(
         _ pixelBuffer: CVPixelBuffer,
         exposureSeconds: Double,
-        gyroRateDegPerSec: Double
+        gyroRateDegPerSec: Double,
+        imuRotHintDeg: Double? = nil
     ) -> StackTelemetryModel? {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -71,7 +84,129 @@ final class StarStackBridge: @unchecked Sendable {
         let w = UInt32(CVPixelBufferGetWidth(pixelBuffer))
         let h = UInt32(CVPixelBufferGetHeight(pixelBuffer))
         let bpr = UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
-        return decodeJSON(starstack_push_light_bgra(handle, base, w, h, bpr, exposureSeconds, gyroRateDegPerSec))
+        return decodeJSON(starstack_push_light_bgra_imu(
+            handle,
+            base,
+            w,
+            h,
+            bpr,
+            exposureSeconds,
+            gyroRateDegPerSec,
+            imuRotHintDeg != nil,
+            imuRotHintDeg ?? 0.0
+        ))
+    }
+
+    func pushLightRGBA16(
+        _ frame: DecodedRGBA16Frame,
+        exposureSeconds: Double,
+        gyroRateDegPerSec: Double,
+        imuRotHintDeg: Double? = nil,
+        isImported: Bool = false
+    ) -> StackTelemetryModel? {
+        frame.data.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt16.self).baseAddress else { return nil }
+            return decodeJSON(starstack_push_light_rgba16(
+                handle,
+                ptr,
+                frame.width,
+                frame.height,
+                frame.rowU16Stride,
+                exposureSeconds,
+                gyroRateDegPerSec,
+                imuRotHintDeg != nil,
+                imuRotHintDeg ?? 0.0,
+                isImported
+            ))
+        }
+    }
+
+    private static let sharedCIContext: CIContext = {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        return CIContext(options: [
+            .workingColorSpace: cs,
+            .cacheIntermediates: false,
+        ])
+    }()
+
+    /// Decodes Apple Night Mode HEIC/JPEG OR 12-bit Apple ProRAW / Bayer RAW DNG data into
+    /// a compact 16-bit RGBA (`UInt16` per channel) buffer for zero-quantization stacking.
+    static func decodeImageDataToRGBA16(_ data: Data, maxDim: Int) -> DecodedRGBA16Frame? {
+        var exifExposure: Double? = nil
+        var utiString: String? = nil
+
+        if let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            utiString = CGImageSourceGetType(src) as String?
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+               let expNum = exif[kCGImagePropertyExifExposureTime] as? Double,
+               expNum.isFinite, expNum > 0 {
+                exifExposure = expNum
+            }
+        }
+
+        let isRaw: Bool = {
+            guard let u = utiString?.lowercased() else { return false }
+            return u.contains("raw") || u.contains("dng")
+        }()
+
+        var ciImage: CIImage? = nil
+        if isRaw, let rawFilter = CIRAWFilter(imageData: data, identifierHint: utiString) {
+            rawFilter.isDraftModeEnabled = false
+            rawFilter.sharpnessAmount = 0.0
+            rawFilter.luminanceNoiseReductionAmount = 0.12
+            rawFilter.colorNoiseReductionAmount = 0.25
+            let nativeMax = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+            if nativeMax > CGFloat(maxDim), nativeMax > 1 {
+                rawFilter.scaleFactor = Float(max(0.15, min(1.0, CGFloat(maxDim) / nativeMax)))
+            }
+            ciImage = rawFilter.outputImage
+        }
+
+        if ciImage == nil {
+            ciImage = CIImage(data: data, options: [.applyOrientationProperty: true])
+        }
+        guard var img = ciImage else { return nil }
+
+        // Normalize origin to (0, 0) and cap max side at `maxDim`
+        let ext = img.extent
+        guard ext.width >= 8, ext.height >= 8 else { return nil }
+        img = img.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+
+        let maxSide = max(ext.width, ext.height)
+        if maxSide > CGFloat(maxDim) {
+            let s = CGFloat(maxDim) / maxSide
+            img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
+
+        let finalRect = img.extent.integral
+        let w = Int(finalRect.width)
+        let h = Int(finalRect.height)
+        guard w >= 8, h >= 8 else { return nil }
+
+        let rowBytes = w * 8 // 4 x UInt16 = 8 bytes/pixel
+        var buf = Data(count: rowBytes * h)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        buf.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress else { return }
+            sharedCIContext.render(
+                img,
+                toBitmap: ptr,
+                rowBytes: rowBytes,
+                bounds: CGRect(x: finalRect.origin.x, y: finalRect.origin.y, width: CGFloat(w), height: CGFloat(h)),
+                format: .RGBA16,
+                colorSpace: cs
+            )
+        }
+
+        return DecodedRGBA16Frame(
+            data: buf,
+            width: UInt32(w),
+            height: UInt32(h),
+            rowU16Stride: UInt32(w * 4),
+            exifExposureSeconds: exifExposure,
+            isRawDNG: isRaw
+        )
     }
 
     func pushDarkBGRA(_ pixelBuffer: CVPixelBuffer) -> StackTelemetryModel? {

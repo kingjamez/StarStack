@@ -33,6 +33,31 @@ char *starstack_push_light_bgra(
     double gyro_rate_deg_s
 );
 
+char *starstack_push_light_bgra_imu(
+    StarStackEngine *engine,
+    const uint8_t *bgra_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row,
+    double exposure_s,
+    double gyro_rate_deg_s,
+    bool has_imu_hint,
+    double imu_rot_hint_deg
+);
+
+char *starstack_push_light_rgba16(
+    StarStackEngine *engine,
+    const uint16_t *rgba16_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_u16_stride,
+    double exposure_s,
+    double gyro_rate_deg_s,
+    bool has_imu_hint,
+    double imu_rot_hint_deg,
+    bool is_imported
+);
+
 char *starstack_push_dark_bgra(
     StarStackEngine *engine,
     const uint8_t *bgra_ptr,

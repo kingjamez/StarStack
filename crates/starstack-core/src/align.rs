@@ -321,8 +321,9 @@ pub fn analyze_luminance(
 }
 
 /// Estimate the 2D rigid alignment (`dx, dy, theta`) mapping `ref_spots` -> `cur_spots`.
-/// Handles both Alt-Az field rotation (up to `max_rot_deg`) and unguided sidereal drift
-/// (up to `max_shift_px`). Falls back to planetary/lunar COM shift if `< 3` stars are present.
+/// Handles both Alt-Az field rotation (up to `max_rot_deg` around optional `imu_rot_hint_deg`)
+/// and unguided sidereal drift (up to `max_shift_px`).
+/// Falls back to 2-star + IMU rotation lock or planetary/lunar COM shift when `< 3` stars match.
 pub fn estimate_rigid_alignment(
     ref_analysis: &FrameAnalysis,
     cur_analysis: &FrameAnalysis,
@@ -330,14 +331,16 @@ pub fn estimate_rigid_alignment(
     height: u32,
     max_shift_px: f64,
     max_rot_deg: f64,
+    imu_rot_hint_deg: Option<f64>,
 ) -> Option<RigidTransform2D> {
     let ox = (width as f64 - 1.0) * 0.5;
     let oy = (height as f64 - 1.0) * 0.5;
     let ref_spots = &ref_analysis.spots;
     let cur_spots = &cur_analysis.spots;
+    let hint_rad = imu_rot_hint_deg.unwrap_or(0.0).to_radians();
 
-    // Planetary / lunar fallback when fewer than 3 stars exist
-    if ref_spots.len() < 3 || cur_spots.len() < 3 {
+    // Planetary / lunar fallback when fewer than 2 stars exist (or < 3 without IMU hint)
+    if ref_spots.len() < 2 || cur_spots.len() < 2 || (ref_spots.len() < 3 && imu_rot_hint_deg.is_none()) || (cur_spots.len() < 3 && imu_rot_hint_deg.is_none()) {
         if let (Some((rx, ry, rw)), Some((cx, cy, cw))) =
             (ref_analysis.bright_com, cur_analysis.bright_com)
         {
@@ -349,7 +352,7 @@ pub fn estimate_rigid_alignment(
                 return Some(RigidTransform2D {
                     dx,
                     dy,
-                    theta_rad: 0.0,
+                    theta_rad: hint_rad,
                     matched_stars: 1,
                     residual_px: 0.0,
                     used_planetary_fallback: true,
@@ -360,8 +363,8 @@ pub fn estimate_rigid_alignment(
     }
 
     let max_rot_rad = max_rot_deg.to_radians();
-    let n_ref_pair = ref_spots.len().min(14);
-    let n_cur_pair = cur_spots.len().min(16);
+    let n_ref_pair = ref_spots.len().min(16);
+    let n_cur_pair = cur_spots.len().min(18);
 
     // Precompute reference star-pair chords (length >= 20 px for good angle precision)
     struct PairChord {
@@ -408,7 +411,7 @@ pub fn estimate_rigid_alignment(
     let mut best_score: f64 = 0.0;
 
     let mut eval_candidate = |dx: f64, dy: f64, theta: f64| {
-        if theta.abs() > max_rot_rad {
+        if wrap_angle(theta - hint_rad).abs() > max_rot_rad {
             return;
         }
         let shift = (dx * dx + dy * dy).sqrt();
@@ -424,14 +427,14 @@ pub fn estimate_rigid_alignment(
             let py = rs.y - oy;
             let tx = c * px - s * py + ox + dx;
             let ty = s * px + c * py + oy + dy;
-            let mut best_d2 = 3.2 * 3.2;
+            let mut best_d2 = 3.5 * 3.5;
             for cs in cur_spots.iter() {
                 let d2 = (cs.x - tx).powi(2) + (cs.y - ty).powi(2);
                 if d2 < best_d2 {
                     best_d2 = d2;
                 }
             }
-            if best_d2 < 3.2 * 3.2 {
+            if best_d2 < 3.5 * 3.5 {
                 count += 1;
                 err_sum += best_d2.sqrt();
             }
@@ -452,13 +455,16 @@ pub fn estimate_rigid_alignment(
         }
     };
 
-    // Always test identity first (zero-drift mount fast path)
+    // Test zero-drift & pure IMU-roll fast paths first
     eval_candidate(0.0, 0.0, 0.0);
+    if imu_rot_hint_deg.is_some() && hint_rad.abs() > 1e-4 {
+        eval_candidate(0.0, 0.0, hint_rad);
+    }
 
-    // Pair-chord geometric voting (handles arbitrary shift + Alt-Az field rotation!)
+    // Pair-chord geometric voting (handles arbitrary shift + Alt-Az field rotation + IMU shake roll!)
     for rp in &ref_pairs {
         for cp in &cur_pairs {
-            if (rp.len - cp.len).abs() > 2.4 {
+            if (rp.len - cp.len).abs() > 2.6 {
                 continue;
             }
             // Test both forward (i->a, j->b) and reversed (i->b, j->a) assignments
@@ -466,7 +472,7 @@ pub fn estimate_rigid_alignment(
                 (rp.i, cp.i, wrap_angle(cp.ang - rp.ang)),
                 (rp.i, cp.j, wrap_angle(cp.ang + std::f64::consts::PI - rp.ang)),
             ] {
-                if ang_diff.abs() > max_rot_rad {
+                if wrap_angle(ang_diff - hint_rad).abs() > max_rot_rad {
                     continue;
                 }
                 let c = ang_diff.cos();
@@ -479,6 +485,64 @@ pub fn estimate_rigid_alignment(
                 let dy = cur_spots[ci].y - ry_rot;
                 eval_candidate(dx, dy, ang_diff);
             }
+        }
+    }
+
+    // 2-Star + IMU Rotation Fallback when sparse/shaky frames only have 2 matching stars
+    if best_tf.is_none() && imu_rot_hint_deg.is_some() {
+        let mut best_two: Option<(f64, RigidTransform2D)> = None;
+        for rp in &ref_pairs {
+            if rp.len < 25.0 {
+                continue;
+            }
+            for cp in &cur_pairs {
+                if (rp.len - cp.len).abs() > 2.2 {
+                    continue;
+                }
+                for &(ri, rj, ci, cj, ang_diff) in &[
+                    (rp.i, rp.j, cp.i, cp.j, wrap_angle(cp.ang - rp.ang)),
+                    (rp.i, rp.j, cp.j, cp.i, wrap_angle(cp.ang + std::f64::consts::PI - rp.ang)),
+                ] {
+                    let rot_err = wrap_angle(ang_diff - hint_rad).abs();
+                    if rot_err > 5.0f64.to_radians() {
+                        continue;
+                    }
+                    let c = ang_diff.cos();
+                    let s = ang_diff.sin();
+                    let px = ref_spots[ri].x - ox;
+                    let py = ref_spots[ri].y - oy;
+                    let dx = cur_spots[ci].x - (c * px - s * py + ox);
+                    let dy = cur_spots[ci].y - (s * px + c * py + oy);
+                    if (dx * dx + dy * dy).sqrt() > max_shift_px {
+                        continue;
+                    }
+                    let cand = RigidTransform2D {
+                        dx,
+                        dy,
+                        theta_rad: ang_diff,
+                        matched_stars: 2,
+                        residual_px: 0.0,
+                        used_planetary_fallback: false,
+                    };
+                    let (tx2, ty2) = cand.apply(ref_spots[rj].x, ref_spots[rj].y, ox, oy);
+                    let err2 = ((cur_spots[cj].x - tx2).powi(2) + (cur_spots[cj].y - ty2).powi(2)).sqrt();
+                    if err2 <= 2.0 {
+                        let cost = err2 + rot_err.to_degrees() * 0.2;
+                        if best_two.as_ref().map(|b| cost < b.0).unwrap_or(true) {
+                            best_two = Some((
+                                cost,
+                                RigidTransform2D {
+                                    residual_px: err2 * 0.5,
+                                    ..cand
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, two_tf)) = best_two {
+            return Some(two_tf);
         }
     }
 
@@ -542,7 +606,7 @@ pub fn estimate_rigid_alignment(
             cross += w * (rx * cy - ry * cx);
         }
         let theta = cross.atan2(dot);
-        if theta.abs() > max_rot_rad {
+        if wrap_angle(theta - hint_rad).abs() > max_rot_rad {
             break;
         }
         let c = theta.cos();

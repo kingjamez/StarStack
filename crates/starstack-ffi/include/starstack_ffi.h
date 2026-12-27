@@ -1,0 +1,70 @@
+#ifndef STARSTACK_FFI_H
+#define STARSTACK_FFI_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct StarStackEngine StarStackEngine;
+
+StarStackEngine *starstack_create(void);
+void starstack_destroy(StarStackEngine *engine);
+void starstack_string_free(char *ptr);
+
+bool starstack_set_config_json(StarStackEngine *engine, const char *json_str);
+bool starstack_set_process_params_json(StarStackEngine *engine, const char *json_str);
+char *starstack_auto_stretch(StarStackEngine *engine);
+
+char *starstack_reset_stack(StarStackEngine *engine);
+char *starstack_clear_dark(StarStackEngine *engine);
+char *starstack_clear_flat(StarStackEngine *engine);
+char *starstack_get_telemetry(StarStackEngine *engine);
+
+char *starstack_push_light_bgra(
+    StarStackEngine *engine,
+    const uint8_t *bgra_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row,
+    double exposure_s,
+    double gyro_rate_deg_s
+);
+
+char *starstack_push_dark_bgra(
+    StarStackEngine *engine,
+    const uint8_t *bgra_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row
+);
+
+char *starstack_push_flat_bgra(
+    StarStackEngine *engine,
+    const uint8_t *bgra_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row
+);
+
+char *starstack_measure_preview_fwhm_bgra(
+    StarStackEngine *engine,
+    const uint8_t *bgra_ptr,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row
+);
+
+bool starstack_rerender_preview(StarStackEngine *engine);
+uint32_t starstack_copy_preview_jpeg(StarStackEngine *engine, uint8_t *out_buf, uint32_t out_cap);
+
+uint32_t starstack_render_export_png16(StarStackEngine *engine);
+uint32_t starstack_copy_export_png16(StarStackEngine *engine, uint8_t *out_buf, uint32_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // STARSTACK_FFI_H

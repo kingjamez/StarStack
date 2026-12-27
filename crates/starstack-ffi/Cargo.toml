@@ -1,0 +1,13 @@
+[package]
+name = "starstack-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+starstack-core.workspace = true

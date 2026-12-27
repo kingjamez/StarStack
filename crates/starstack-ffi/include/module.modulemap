@@ -1,0 +1,4 @@
+module StarStackFFI {
+    header "starstack_ffi.h"
+    export *
+}

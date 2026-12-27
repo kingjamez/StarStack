@@ -1,0 +1,6 @@
+/target
+ios/StarStack/Frameworks/
+ios/StarStack/DerivedData/
+.DS_Store
+*.xcuserdata
+xcuserdata/
